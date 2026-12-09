@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -45,12 +46,34 @@ struct SRConfig {
     double hoistMutationProb = 0.25;    // poda: promove um filho para o lugar do pai
     double subtreeMutationProb = 0.25;  // substitui o no por uma subarvore nova
     double immigrantRate = 0.10;        // fracao de arvores novas rasas por geracao
-    double parsimonyWeight = 1.0;       // peso da complexidade no criterio BIC
+    double parsimonyWeight = 2.0;       // peso da complexidade no criterio BIC
     double targetCost = 1e-8;
     bool useJIT = false;
     SIMDMode simdMode = SIMDMode::AUTO;
     bool enableFMA = true;
     bool verbose = true;
+    
+    int lbfgsProbeIter = 12;             // iteracoes iniciais de sonda antes de liberar o teto
+    int lbfgsTopK = 16;                 // top-K por MSE inicial que recebem teto completo
+    double lbfgsSkipFactor = 1e4;       // pula L-BFGS se initialMSE > bestCost * lbfgsSkipFactor
+    double lbfgsImproveRatio = 0.075;    // exige >=15% de reducao na sonda para continuar ate lbfgsMaxIter
+};
+
+struct SRStats {
+    int generationsRun = 0;
+    double totalSec = 0.0;
+    double simpSec = 0.0;
+    double optSec = 0.0;
+    double fitSec = 0.0;
+    double sortSec = 0.0;
+    double crossSec = 0.0;
+
+    // Tempo acumulado entre threads OpenMP (dividir por num_threads para tempo de parede)
+    double jitCompileThreadSec = 0.0;
+    double kernelEvalThreadSec = 0.0;
+    std::uint64_t jitCompilations = 0;
+    std::uint64_t kernelEvaluations = 0;
+    std::uint64_t lbfgsCalls = 0;
 };
 
 struct NodeSlot {
@@ -173,20 +196,6 @@ public:
         return (nnodes != oldNodes) || (nconstants != oldConsts);
     }
 
-    static double mseFromPredictions(const std::vector<double>& pred,
-                                     const std::vector<double>& Y) noexcept {
-        const std::size_t n = Y.size();
-        double sse = 0.0;
-        for (std::size_t i = 0; i < n; ++i) {
-            const double diff = pred[i] - Y[i];
-            sse += diff * diff;
-        }
-        if (!std::isfinite(sse)) {
-            return std::numeric_limits<double>::infinity();
-        }
-        return sse / static_cast<double>(n);
-    }
-
     void computeCost(const std::vector<std::vector<double>>& X,
                      const std::vector<double>& Y) {
         const std::size_t n = X.size();
@@ -205,24 +214,11 @@ public:
     void computeCostJIT(const std::vector<std::string>& vars,
                         const double* const* X_ptrs,
                         const std::vector<double>& Y,
-                        std::vector<double>& predBuf,
                         SIMDMode simdMode = SIMDMode::AUTO,
                         bool enableFMA = true) {
-        const std::size_t n = Y.size();
-        predBuf.resize(n);
-        JIT jit(ast, vars, simdMode, enableFMA);
-        jit.evalBatch(X_ptrs, predBuf.data(), n);
-        cost = mseFromPredictions(predBuf, Y);
+        JIT jit = JIT::compileMSE(ast, vars, simdMode, enableFMA);
+        cost = jit.evalMSE(X_ptrs, Y.data(), Y.size());
         costValid = true;
-    }
-
-    void computeCostJIT(const std::vector<std::string>& vars,
-                        const double* const* X_ptrs,
-                        const std::vector<double>& Y,
-                        SIMDMode simdMode = SIMDMode::AUTO,
-                        bool enableFMA = true) {
-        std::vector<double> predBuf(Y.size());
-        computeCostJIT(vars, X_ptrs, Y, predBuf, simdMode, enableFMA);
     }
 
     std::vector<NodeSlot> collectSlots() {
@@ -310,61 +306,7 @@ private:
         return const_cast<BaseNode*>(node)->getString();
     }
 
-    static void extractMulFactors(BaseNode* n, double& constProd, std::vector<BaseNode*>& factors) {
-        if (auto* m = dynamic_cast<MulNode*>(n)) {
-            BaseNode* l = m->left;
-            BaseNode* r = m->right;
-            m->left = nullptr;
-            m->right = nullptr;
-            delete m;
-            extractMulFactors(l, constProd, factors);
-            extractMulFactors(r, constProd, factors);
-        } else if (auto* c = dynamic_cast<ConstantNode*>(n)) {
-            constProd *= c->value;
-            delete c;
-        } else {
-            factors.push_back(n);
-        }
-    }
-
-    static void simplifyMul(BaseNode*& node) {
-        double constProd = 1.0;
-        std::vector<BaseNode*> factors;
-        extractMulFactors(node, constProd, factors);
-
-        if (!std::isfinite(constProd)) {
-            for (BaseNode* f : factors) destroyAST(f);
-            node = new ConstantNode(std::numeric_limits<double>::quiet_NaN(), -1);
-            return;
-        }
-        if (std::abs(constProd) <= kZeroEps) {
-            for (BaseNode* f : factors) destroyAST(f);
-            node = new ConstantNode(0.0, -1);
-            return;
-        }
-        if (factors.empty()) {
-            node = new ConstantNode(constProd, -1);
-            return;
-        }
-
-        std::vector<std::pair<std::string, BaseNode*>> keyed;
-        keyed.reserve(factors.size());
-        for (BaseNode* f : factors) {
-            keyed.emplace_back(canonicalKey(f), f);
-        }
-        std::sort(keyed.begin(), keyed.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-
-        BaseNode* acc = keyed[0].second;
-        for (std::size_t i = 1; i < keyed.size(); ++i) {
-            acc = new MulNode(acc, keyed[i].second);
-        }
-        if (std::abs(constProd - 1.0) > kZeroEps) {
-            acc = new MulNode(new ConstantNode(constProd, -1), acc);
-        }
-        node = acc;
-    }
-
+    
     static void extractAddTerms(BaseNode* n, double sign, std::vector<LinearTerm>& terms) {
         if (auto* a = dynamic_cast<AddNode*>(n)) {
             BaseNode* l = a->left;
@@ -409,6 +351,261 @@ private:
             terms.push_back({sign, n});
         }
     }
+    // Extrai (constante, resto_do_produto) se o no for uma multiplicacao com constante
+    static bool splitConstMul(BaseNode* n, double& cOut, BaseNode*& restOut) {
+        auto* m = dynamic_cast<MulNode*>(n);
+        if (!m) return false;
+
+        if (auto* lc = dynamic_cast<ConstantNode*>(m->left)) {
+            cOut = lc->value;
+            restOut = m->right;
+            m->left = nullptr;
+            m->right = nullptr;
+            delete m;
+            delete lc;
+            return true;
+        }
+        if (auto* rc = dynamic_cast<ConstantNode*>(m->right)) {
+            cOut = rc->value;
+            restOut = m->left;
+            m->left = nullptr;
+            m->right = nullptr;
+            delete m;
+            delete rc;
+            return true;
+        }
+        return false;
+    }
+
+    // Coleta fatores de uma multiplicacao e puxa constantes de (const / den)
+    static void extractMulFactors(BaseNode* n,
+                                  double& constProd,
+                                  std::vector<BaseNode*>& factors,
+                                  int divLiftDepth = 0) {
+        if (auto* m = dynamic_cast<MulNode*>(n)) {
+            BaseNode* l = m->left;
+            BaseNode* r = m->right;
+            m->left = nullptr;
+            m->right = nullptr;
+            delete m;
+            extractMulFactors(l, constProd, factors, divLiftDepth);
+            extractMulFactors(r, constProd, factors, divLiftDepth);
+        } else if (auto* c = dynamic_cast<ConstantNode*>(n)) {
+            constProd *= c->value;
+            delete c;
+        } else if (divLiftDepth < 1) {
+            if (auto* d = dynamic_cast<DivNode*>(n)) {
+                if (auto* numC = dynamic_cast<ConstantNode*>(d->left)) {
+                    const double cVal = numC->value;
+                    BaseNode* den = d->right;
+                    d->left = nullptr;
+                    d->right = nullptr;
+                    delete d;
+                    delete numC;
+                    constProd *= cVal;
+                    factors.push_back(new DivNode(new ConstantNode(1.0, -1), den));
+                    return;
+                }
+            }
+            factors.push_back(n);
+        } else {
+            factors.push_back(n);
+        }
+    }
+
+    static void simplifyMul(BaseNode*& node, int divLiftDepth = 0) {
+        double constProd = 1.0;
+        std::vector<BaseNode*> factors;
+        extractMulFactors(node, constProd, factors, divLiftDepth);
+
+        if (!std::isfinite(constProd)) {
+            for (BaseNode* f : factors) destroyAST(f);
+            node = new ConstantNode(std::numeric_limits<double>::quiet_NaN(), -1);
+            return;
+        }
+        if (std::abs(constProd) <= kZeroEps) {
+            for (BaseNode* f : factors) destroyAST(f);
+            node = new ConstantNode(0.0, -1);
+            return;
+        }
+        if (factors.empty()) {
+            node = new ConstantNode(constProd, -1);
+            return;
+        }
+
+        // Se houver exatamente um (1.0 / den) e constProd != 1, dobra constProd direto no numerador
+        if (std::abs(constProd - 1.0) > kZeroEps && factors.size() == 1) {
+            if (auto* d = dynamic_cast<DivNode*>(factors[0])) {
+                if (auto* oneC = dynamic_cast<ConstantNode*>(d->left)) {
+                    if (std::abs(oneC->value - 1.0) <= kZeroEps) {
+                        BaseNode* den = d->right;
+                        d->left = nullptr;
+                        d->right = nullptr;
+                        delete d;
+                        delete oneC;
+                        node = new DivNode(new ConstantNode(constProd, -1), den);
+                        return;
+                    }
+                }
+            }
+        }
+
+        std::vector<std::pair<std::string, BaseNode*>> keyed;
+        keyed.reserve(factors.size());
+        for (BaseNode* f : factors) {
+            keyed.emplace_back(canonicalKey(f), f);
+        }
+        std::sort(keyed.begin(), keyed.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        BaseNode* acc = keyed[0].second;
+        for (std::size_t i = 1; i < keyed.size(); ++i) {
+            acc = new MulNode(acc, keyed[i].second);
+        }
+        if (std::abs(constProd - 1.0) > kZeroEps) {
+            acc = new MulNode(new ConstantNode(constProd, -1), acc);
+        }
+        node = acc;
+    }
+
+    // Decompoe um termo linear (sign * expr) em (escalar, vetor de fatores multiplicativos)
+    static void decomposeTermFactors(BaseNode* expr,
+                                     double sign,
+                                     double& coeffOut,
+                                     std::vector<BaseNode*>& mulFactors) {
+        coeffOut = sign;
+        mulFactors.clear();
+
+        double cMul = 1.0;
+        std::vector<BaseNode*> rawFactors;
+        extractMulFactors(expr, cMul, rawFactors, 1);
+        coeffOut *= cMul;
+        mulFactors = std::move(rawFactors);
+    }
+
+    // Tenta fatorar um fator comum entre dois termos da soma (A*B + C*B -> B*(A + C))
+    static bool tryFactorCommonInAdd(std::vector<LinearTerm>& terms, BaseNode*& outNode) {
+        const std::size_t m = terms.size();
+        if (m < 2) return false;
+
+        struct TermDecomp {
+            double coeff;
+            std::vector<std::pair<std::string, BaseNode*>> factors;
+        };
+
+        std::vector<TermDecomp> decomp(m);
+        for (std::size_t i = 0; i < m; ++i) {
+            if (!terms[i].expr) {
+                // Limpa nos alocados se abortar
+                for (std::size_t j = 0; j <= i; ++j) {
+                    for (auto& kv : decomp[j].factors) destroyAST(kv.second);
+                }
+                return false;
+            }
+            double c = 1.0;
+            std::vector<BaseNode*> fs;
+            decomposeTermFactors(terms[i].expr, terms[i].coeff, c, fs);
+            decomp[i].coeff = c;
+            decomp[i].factors.reserve(fs.size());
+            for (BaseNode* f : fs) {
+                decomp[i].factors.emplace_back(canonicalKey(f), f);
+            }
+            std::sort(decomp[i].factors.begin(), decomp[i].factors.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+
+        // Procura o fator comum que aparece no maior numero de termos (>= 2)
+        std::unordered_map<std::string, int> freq;
+        for (const auto& td : decomp) {
+            std::unordered_set<std::string> seenInTerm;
+            for (const auto& kv : td.factors) {
+                if (seenInTerm.insert(kv.first).second) {
+                    ++freq[kv.first];
+                }
+            }
+        }
+
+        std::string bestKey;
+        int bestCount = 1;
+        for (const auto& kv : freq) {
+            if (kv.second > bestCount) {
+                bestCount = kv.second;
+                bestKey = kv.first;
+            }
+        }
+
+        if (bestCount < 2 || bestKey.empty()) {
+            for (auto& td : decomp) {
+                for (auto& kv : td.factors) destroyAST(kv.second);
+            }
+            return false;
+        }
+
+        BaseNode* commonFactor = nullptr;
+        std::vector<BaseNode*> factoredTerms;
+        std::vector<BaseNode*> remainingTerms;
+
+        for (auto& td : decomp) {
+            bool hasCommon = false;
+            std::vector<BaseNode*> otherFactors;
+            otherFactors.reserve(td.factors.size());
+
+            for (auto& kv : td.factors) {
+                if (!hasCommon && kv.first == bestKey) {
+                    hasCommon = true;
+                    if (!commonFactor) {
+                        commonFactor = kv.second;
+                    } else {
+                        destroyAST(kv.second);
+                    }
+                } else {
+                    otherFactors.push_back(kv.second);
+                }
+            }
+
+            if (hasCommon) {
+                BaseNode* inner = new ConstantNode(td.coeff, -1);
+                for (BaseNode* of : otherFactors) {
+                    inner = new MulNode(inner, of);
+                }
+                factoredTerms.push_back(inner);
+            } else {
+                BaseNode* rem = new ConstantNode(td.coeff, -1);
+                for (BaseNode* of : otherFactors) {
+                    rem = new MulNode(rem, of);
+                }
+                remainingTerms.push_back(rem);
+            }
+        }
+
+        if (!commonFactor || factoredTerms.size() < 2) {
+            destroyAST(commonFactor);
+            for (BaseNode* ft : factoredTerms) destroyAST(ft);
+            for (BaseNode* rt : remainingTerms) destroyAST(rt);
+            return false;
+        }
+
+        BaseNode* sumFactored = factoredTerms[0];
+        for (std::size_t i = 1; i < factoredTerms.size(); ++i) {
+            sumFactored = new AddNode(sumFactored, factoredTerms[i]);
+        }
+
+        BaseNode* result = new MulNode(commonFactor, sumFactored);
+        for (BaseNode* rt : remainingTerms) {
+            result = new AddNode(result, rt);
+        }
+
+        // Destroi os termos originais e re-simplifica a nova arvore
+        for (auto& t : terms) {
+            destroyAST(t.expr);
+            t.expr = nullptr;
+        }
+        terms.clear();
+
+        simplifyBottomUp(result);
+        outNode = result;
+        return true;
+    }
 
     static void simplifyAddSub(BaseNode*& node) {
         std::vector<LinearTerm> terms;
@@ -443,15 +640,15 @@ private:
         std::sort(grouped.begin(), grouped.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
 
-        std::vector<BaseNode*> addends;
-        addends.reserve(grouped.size() + 1);
+        std::vector<LinearTerm> activeTerms;
+        activeTerms.reserve(grouped.size() + 1);
 
         for (auto& kv : grouped) {
             double c = kv.second.coeff;
             BaseNode* expr = kv.second.expr;
             if (!std::isfinite(c)) {
                 destroyAST(expr);
-                for (BaseNode* a : addends) destroyAST(a);
+                for (auto& at : activeTerms) destroyAST(at.expr);
                 node = new ConstantNode(std::numeric_limits<double>::quiet_NaN(), -1);
                 return;
             }
@@ -459,20 +656,35 @@ private:
                 destroyAST(expr);
                 continue;
             }
-            if (std::abs(c - 1.0) <= kZeroEps) {
-                addends.push_back(expr);
-            } else {
-                addends.push_back(new MulNode(new ConstantNode(c, -1), expr));
-            }
+            activeTerms.push_back({c, expr});
         }
 
         if (std::abs(constSum) > kZeroEps) {
-            addends.push_back(new ConstantNode(constSum, -1));
+            activeTerms.push_back({constSum, new ConstantNode(1.0, -1)});
         }
 
-        if (addends.empty()) {
+        if (activeTerms.empty()) {
             node = new ConstantNode(0.0, -1);
             return;
+        }
+
+        // Tenta fatorar termos com fator comum antes de montar a soma final
+        if (activeTerms.size() >= 2) {
+            BaseNode* factoredNode = nullptr;
+            if (tryFactorCommonInAdd(activeTerms, factoredNode)) {
+                node = factoredNode;
+                return;
+            }
+        }
+
+        std::vector<BaseNode*> addends;
+        addends.reserve(activeTerms.size());
+        for (auto& at : activeTerms) {
+            if (std::abs(at.coeff - 1.0) <= kZeroEps) {
+                addends.push_back(at.expr);
+            } else {
+                addends.push_back(new MulNode(new ConstantNode(at.coeff, -1), at.expr));
+            }
         }
 
         BaseNode* acc = addends[0];
@@ -481,14 +693,126 @@ private:
         }
         node = acc;
     }
+    // Extrai a soma de constantes puras em uma subarvore de + / -
+    static double extractConstSumOnly(const BaseNode* n, double sign = 1.0) {
+        if (!n) return 0.0;
+        if (auto* c = dynamic_cast<const ConstantNode*>(n)) {
+            return sign * c->value;
+        }
+        if (auto* a = dynamic_cast<const AddNode*>(n)) {
+            return extractConstSumOnly(a->left, sign) + extractConstSumOnly(a->right, sign);
+        }
+        if (auto* s = dynamic_cast<const SubNode*>(n)) {
+            return extractConstSumOnly(s->left, sign) - extractConstSumOnly(s->right, sign);
+        }
+        return 0.0;
+    }
 
+    // Multiplica uma subarvore por um escalar constante (para normalizar razoes)
+    static BaseNode* scaleSubtree(BaseNode* n, double factor) {
+        if (!n) return nullptr;
+        if (std::abs(factor - 1.0) <= kZeroEps) {
+            return n;
+        }
+        if (auto* c = dynamic_cast<ConstantNode*>(n)) {
+            c->value *= factor;
+            return c;
+        }
+        if (auto* a = dynamic_cast<AddNode*>(n)) {
+            a->left = scaleSubtree(a->left, factor);
+            a->right = scaleSubtree(a->right, factor);
+            return a;
+        }
+        if (auto* s = dynamic_cast<SubNode*>(n)) {
+            s->left = scaleSubtree(s->left, factor);
+            s->right = scaleSubtree(s->right, factor);
+            return s;
+        }
+        return new MulNode(new ConstantNode(factor, -1), n);
+    }
+
+    static bool simplifyDiv(BaseNode*& node) {
+        auto* div = dynamic_cast<DivNode*>(node);
+        if (!div) return false;
+
+        auto* lc = dynamic_cast<ConstantNode*>(div->left);
+        auto* rc = dynamic_cast<ConstantNode*>(div->right);
+
+        // 1) Constante / Constante
+        if (lc && rc) {
+            const double val = div->operate(lc->value, rc->value);
+            if (std::isfinite(val)) {
+                destroyAST(node);
+                node = new ConstantNode(val, -1);
+                return true;
+            }
+            return false;
+        }
+
+        // 2) 0 / expr -> 0
+        if (lc && std::abs(lc->value) <= kZeroEps) {
+            destroyAST(node);
+            node = new ConstantNode(0.0, -1);
+            return true;
+        }
+
+        // 3) expr / 1 -> expr
+        if (rc && std::abs(rc->value - 1.0) <= kZeroEps) {
+            BaseNode* kept = div->left;
+            div->left = nullptr;
+            destroyAST(node);
+            node = kept;
+            return true;
+        }
+
+        // 4) expr / expr -> 1
+        if (canonicalKey(div->left) == canonicalKey(div->right)) {
+            destroyAST(node);
+            node = new ConstantNode(1.0, -1);
+            return true;
+        }
+
+        // 5) Normalizacao de escala por constante aditiva no denominador
+        const double denConst = extractConstSumOnly(div->right, 1.0);
+        if (std::isfinite(denConst) && std::abs(denConst) > 1e-4 && std::abs(denConst) < 1e6) {
+            const double invScale = 1.0 / denConst;
+            if (std::isfinite(invScale) && std::abs(invScale - 1.0) > 1e-6) {
+                BaseNode* num = div->left;
+                BaseNode* den = div->right;
+                div->left = nullptr;
+                div->right = nullptr;
+                delete div;
+
+                BaseNode* scaledNum = scaleSubtree(num, invScale);
+                BaseNode* scaledDen = scaleSubtree(den, invScale);
+                node = new DivNode(scaledNum, scaledDen);
+
+                // Re-simplifica os novos nos criados sem entrar em loop infinito de escala
+                if (auto* newDiv = dynamic_cast<DivNode*>(node)) {
+                    simplifyBottomUp(newDiv->left);
+                    simplifyBottomUp(newDiv->right);
+                    auto* nlc = dynamic_cast<ConstantNode*>(newDiv->left);
+                    auto* nrc = dynamic_cast<ConstantNode*>(newDiv->right);
+                    if (nlc && nrc && std::isfinite(newDiv->operate(nlc->value, nrc->value))) {
+                        const double v = newDiv->operate(nlc->value, nrc->value);
+                        destroyAST(node);
+                        node = new ConstantNode(v, -1);
+                    }
+                }
+                return true;
+            }
+        }
+
+        return false;
+    }
+    
     static void simplifyBottomUp(BaseNode*& node) {
         if (!node) return;
 
         if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
             simplifyBottomUp(bin->left);
             simplifyBottomUp(bin->right);
-
+            
             if (dynamic_cast<MulNode*>(bin)) {
                 simplifyMul(node);
                 return;
@@ -497,35 +821,9 @@ private:
                 simplifyAddSub(node);
                 return;
             }
-            if (auto* div = dynamic_cast<DivNode*>(bin)) {
-                auto* lc = dynamic_cast<ConstantNode*>(div->left);
-                auto* rc = dynamic_cast<ConstantNode*>(div->right);
-
-                if (lc && rc) {
-                    double val = div->operate(lc->value, rc->value);
-                    if (std::isfinite(val)) {
-                        destroyAST(node);
-                        node = new ConstantNode(val, -1);
-                    }
-                    return;
-                }
-                if (lc && std::abs(lc->value) <= kZeroEps) {
-                    destroyAST(node);
-                    node = new ConstantNode(0.0, -1);
-                    return;
-                }
-                if (rc && std::abs(rc->value - 1.0) <= kZeroEps) {
-                    BaseNode* kept = div->left;
-                    div->left = nullptr;
-                    destroyAST(node);
-                    node = kept;
-                    return;
-                }
-                if (canonicalKey(div->left) == canonicalKey(div->right)) {
-                    destroyAST(node);
-                    node = new ConstantNode(1.0, -1);
-                    return;
-                }
+            if (dynamic_cast<DivNode*>(bin)) {
+                simplifyDiv(node);
+                return;
             }
         } else if (auto* un = dynamic_cast<UnaryNode*>(node)) {
             simplifyBottomUp(un->child);
@@ -631,10 +929,13 @@ public:
 
         buildSoA();
 
-        // Inicializa deteccao de CPU fora da regiao OpenMP (thread-safe)
         if (this->config.useJIT) {
             (void)JIT::cpuSupportsAVX2FMA();
             (void)JIT::cpuSupportsAVX512F();
+            #pragma omp parallel
+            {
+                (void)JIT::threadArena();
+            }
         }
 
         parseOperators(allowedOpStrings);
@@ -650,6 +951,9 @@ public:
             return std::chrono::duration<double>(SteadyClock::now() - t0).count();
         };
 
+        stats_ = SRStats{};
+        const auto tRunStart = SteadyClock::now();
+
         if (config.verbose && config.useJIT) {
             SIMDMode resolved = config.simdMode;
             if (resolved == SIMDMode::AUTO) {
@@ -657,29 +961,37 @@ public:
                          : JIT::cpuSupportsAVX2FMA() ? SIMDMode::AVX2_FMA
                                                      : SIMDMode::SCALAR_SSE2;
             }
-            std::cout << "[SR] JIT ativo: mode=" << JIT::modeName(resolved)
-                      << " | fma=" << (config.enableFMA ? "ON" : "OFF") << '\n';
+            const bool arenaOk = JIT::threadArena()->isValid();
+            std::cout << "[SR] JIT FUSED_SSE ativo: mode=" << JIT::modeName(resolved)
+                      << " | fma=" << (config.enableFMA ? "ON" : "OFF")
+                      << " | arena=" << (arenaOk ? "ON" : "FALLBACK") << '\n';
         }
 
         double bestFitnessEver = -std::numeric_limits<double>::infinity();
         int stagnantGens = 0;
 
         for (int gen = 0; gen < config.maxGenerations; ++gen) {
+            ++stats_.generationsRun;
+
             auto tSimp = SteadyClock::now();
             simplifyPopulation();
             double simpTime = elapsedSec(tSimp);
+            stats_.simpSec += simpTime;
 
             auto tOpt = SteadyClock::now();
             optimizeCoefficients();
             double optTime = elapsedSec(tOpt);
+            stats_.optSec += optTime;
 
             auto tFit = SteadyClock::now();
             updateFitness();
             double fitTime = elapsedSec(tFit);
+            stats_.fitSec += fitTime;
 
             auto tSort = SteadyClock::now();
             sortIndividuals();
             double sortTime = elapsedSec(tSort);
+            stats_.sortSec += sortTime;
 
             if (config.verbose) {
                 std::cout << "===================================================================\n"
@@ -716,17 +1028,22 @@ public:
             }
 
             if (gen + 1 < config.maxGenerations) {
+                auto tCross = SteadyClock::now();
                 crossPopulation();
+                stats_.crossSec += elapsedSec(tCross);
             }
         }
 
+        stats_.totalSec = elapsedSec(tRunStart);
         return population[0];
     }
 
     const Individual& bestIndividual() const { return population.front(); }
+    const SRStats& stats() const noexcept { return stats_; }
 
 private:
     SRConfig config;
+    SRStats stats_;
     std::vector<Individual> population;
     std::vector<std::vector<double>> X;
     std::vector<double> Y;
@@ -856,35 +1173,165 @@ private:
 
     void optimizeCoefficients() {
         if (config.lbfgsMaxIter <= 0) return;
+        using SteadyClock = std::chrono::steady_clock;
         const std::size_t n = X.size();
+        const double* yPtr = Y.data();
 
-        #pragma omp parallel
+        double bestKnownCost = std::numeric_limits<double>::infinity();
+        for (const auto& ind : population) {
+            if (std::isfinite(ind.cost) && ind.cost < bestKnownCost) {
+                bestKnownCost = ind.cost;
+            }
+        }
+
+        // Identifica indices dos top-K candidatos elegiveis por MSE inicial rapido
+        struct CandRef {
+            int idx;
+            double estMse;
+        };
+        std::vector<CandRef> candidates;
+        candidates.reserve(population.size());
+
+        std::vector<double> initialMses(population.size(), std::numeric_limits<double>::infinity());
+        std::vector<std::vector<double>> initialCoeffsList(population.size());
+
+        double totalCompileSec = 0.0;
+        double totalEvalSec = 0.0;
+        std::uint64_t totalCompiles = 0;
+        std::uint64_t totalEvals = 0;
+        std::uint64_t totalLbfgs = 0;
+
+        // Fase 1: avalia initialMSE uma vez e filtra candidatos muito ruins
+        #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals)
         {
-            std::vector<double> pred(config.useJIT ? n : 0);
-
+            std::vector<CandRef> localCands;
             #pragma omp for schedule(dynamic)
             for (int i = 0; i < static_cast<int>(population.size()); ++i) {
                 Individual& ind = population[i];
                 if (!ind.dirty || ind.nconstants == 0) continue;
 
-                const std::vector<double> initialCoeffs = ind.getConstants();
-                double initialMSE = std::numeric_limits<double>::infinity();
+                initialCoeffsList[i] = ind.getConstants();
+                double m0 = std::numeric_limits<double>::infinity();
+
+                if (config.useJIT) {
+                    try {
+                        auto tC = SteadyClock::now();
+                        JIT jit = JIT::compileMSE(ind.ast, vars, config.simdMode, config.enableFMA);
+                        totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                        ++totalCompiles;
+
+                        auto tE = SteadyClock::now();
+                        m0 = jit.evalMSE(X_ptrs_.data(), initialCoeffsList[i].data(), yPtr, n);
+                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        ++totalEvals;
+                    } catch (const std::runtime_error&) {
+                        auto tE = SteadyClock::now();
+                        m0 = calculateMSEExact(ind, initialCoeffsList[i]);
+                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        ++totalEvals;
+                    }
+                } else {
+                    auto tE = SteadyClock::now();
+                    m0 = calculateMSEExact(ind, initialCoeffsList[i]);
+                    totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                    ++totalEvals;
+                }
+
+                initialMses[i] = m0;
+
+                const bool wayTooBad =
+                    std::isfinite(bestKnownCost) &&
+                    config.lbfgsSkipFactor > 0.0 &&
+                    (!std::isfinite(m0) || m0 > bestKnownCost * config.lbfgsSkipFactor);
+
+                if (wayTooBad) {
+                    // Sem L-BFGS: reaproveita m0 diretamente
+                    ind.cost = m0;
+                    ind.costValid = true;
+                } else if (std::isfinite(m0)) {
+                    localCands.push_back({i, m0});
+                } else {
+                    ind.cost = m0;
+                    ind.costValid = true;
+                }
+            }
+
+            #pragma omp critical
+            {
+                candidates.insert(candidates.end(), localCands.begin(), localCands.end());
+            }
+        }
+
+        if (candidates.empty()) {
+            stats_.jitCompileThreadSec += totalCompileSec;
+            stats_.kernelEvalThreadSec += totalEvalSec;
+            stats_.jitCompilations += totalCompiles;
+            stats_.kernelEvaluations += totalEvals;
+            return;
+        }
+
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const CandRef& a, const CandRef& b) { return a.estMse < b.estMse; });
+
+        std::vector<bool> isTopK(population.size(), false);
+        const int kLimit = std::min<int>(config.lbfgsTopK, static_cast<int>(candidates.size()));
+        for (int k = 0; k < kLimit; ++k) {
+            isTopK[candidates[static_cast<std::size_t>(k)].idx] = true;
+        }
+
+        const int probeIter = std::clamp(config.lbfgsProbeIter, 1, config.lbfgsMaxIter);
+
+        // Fase 2: L-BFGS com sonda curta e promocao para candidatos bons/promissores
+        #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, totalLbfgs)
+        {
+            #pragma omp for schedule(dynamic)
+            for (std::size_t cIdx = 0; cIdx < candidates.size(); ++cIdx) {
+                const int i = candidates[cIdx].idx;
+                Individual& ind = population[i];
+                const double initialMSE = initialMses[i];
+                const auto& initialCoeffs = initialCoeffsList[i];
+
                 double optimizedMSE = std::numeric_limits<double>::infinity();
                 std::vector<double> optimizedCoeffs;
 
-                auto runLbfgs = [&](auto&& exactMSEFunc) {
-                    initialMSE = exactMSEFunc(initialCoeffs);
-                    if (!std::isfinite(initialMSE)) {
-                        return;
-                    }
-
+                auto runBoundedLbfgs = [&](auto&& exactMSEFunc) {
                     auto lbfgsFunc = [&](const std::vector<double>& coeffs) -> double {
                         const double m = exactMSEFunc(coeffs);
                         return std::isfinite(m) ? m : 1e30;
                     };
 
-                    optimizedCoeffs = lbgfs::L_bfgs(
-                        lbfgsFunc, initialCoeffs, config.lbfgsMaxIter, config.lbfgsHistory).first;
+                    if (isTopK[i] || probeIter >= config.lbfgsMaxIter) {
+                        ++totalLbfgs;
+                        optimizedCoeffs = lbgfs::L_bfgs(
+                            lbfgsFunc, initialCoeffs, config.lbfgsMaxIter, config.lbfgsHistory).first;
+                    } else {
+                        ++totalLbfgs;
+                        auto probeCoeffs = lbgfs::L_bfgs(
+                            lbfgsFunc, initialCoeffs, probeIter, config.lbfgsHistory).first;
+
+                        bool probeValid = (probeCoeffs.size() == initialCoeffs.size());
+                        for (double v : probeCoeffs) {
+                            if (!std::isfinite(v)) {
+                                probeValid = false;
+                                break;
+                            }
+                        }
+
+                        double probeMSE = probeValid ? exactMSEFunc(probeCoeffs)
+                                                     : std::numeric_limits<double>::infinity();
+                        const bool improvedEnough =
+                            std::isfinite(probeMSE) &&
+                            probeMSE <= initialMSE * (1.0 - config.lbfgsImproveRatio);
+
+                        if (improvedEnough && probeIter < config.lbfgsMaxIter) {
+                            ++totalLbfgs;
+                            optimizedCoeffs = lbgfs::L_bfgs(
+                                lbfgsFunc, probeCoeffs, config.lbfgsMaxIter, config.lbfgsHistory).first;
+                        } else {
+                            optimizedCoeffs = std::move(probeCoeffs);
+                            optimizedMSE = probeMSE;
+                        }
+                    }
 
                     bool valid = (optimizedCoeffs.size() == initialCoeffs.size());
                     for (double v : optimizedCoeffs) {
@@ -893,8 +1340,7 @@ private:
                             break;
                         }
                     }
-
-                    if (valid) {
+                    if (valid && !std::isfinite(optimizedMSE)) {
                         optimizedMSE = exactMSEFunc(optimizedCoeffs);
                     }
                 };
@@ -902,20 +1348,31 @@ private:
                 bool usedJIT = false;
                 if (config.useJIT) {
                     try {
-                        JIT jit(ind.ast, vars, config.simdMode, config.enableFMA);
+                        auto tC = SteadyClock::now();
+                        JIT jit = JIT::compileMSE(ind.ast, vars, config.simdMode, config.enableFMA);
+                        totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                        ++totalCompiles;
                         usedJIT = true;
-                        runLbfgs([&](const std::vector<double>& coeffs) -> double {
-                            jit.evalBatch(X_ptrs_.data(), coeffs.data(), pred.data(), n);
-                            return Individual::mseFromPredictions(pred, Y);
+
+                        runBoundedLbfgs([&](const std::vector<double>& coeffs) -> double {
+                            auto tE = SteadyClock::now();
+                            double mse = jit.evalMSE(X_ptrs_.data(), coeffs.data(), yPtr, n);
+                            totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                            ++totalEvals;
+                            return mse;
                         });
                     } catch (const std::runtime_error&) {
-                        usedJIT = false; // fallback seguro para interpretador
+                        usedJIT = false;
                     }
                 }
 
                 if (!usedJIT) {
-                    runLbfgs([&](const std::vector<double>& coeffs) -> double {
-                        return calculateMSEExact(ind, coeffs);
+                    runBoundedLbfgs([&](const std::vector<double>& coeffs) -> double {
+                        auto tE = SteadyClock::now();
+                        double mse = calculateMSEExact(ind, coeffs);
+                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        ++totalEvals;
+                        return mse;
                     });
                 }
 
@@ -923,7 +1380,6 @@ private:
                     ind.setConstants(optimizedCoeffs);
                     const bool changed = ind.simplify();
                     ind.cost = optimizedMSE;
-                    // Se a simplificacao nao alterou a arvore, evita recompilar/reavaliar em updateFitness
                     ind.costValid = !changed;
                 } else {
                     ind.cost = initialMSE;
@@ -931,17 +1387,26 @@ private:
                 }
             }
         }
-    }
 
+        stats_.jitCompileThreadSec += totalCompileSec;
+        stats_.kernelEvalThreadSec += totalEvalSec;
+        stats_.jitCompilations += totalCompiles;
+        stats_.kernelEvaluations += totalEvals;
+        stats_.lbfgsCalls += totalLbfgs;
+    }
+    
     void updateFitness() {
-        const std::size_t nSamples = X.size();
-        const double n = static_cast<double>(nSamples);
+        using SteadyClock = std::chrono::steady_clock;
+        const double n = static_cast<double>(X.size());
         const double logN = std::log(std::max(n, 2.0));
 
-        #pragma omp parallel
-        {
-            std::vector<double> pred(config.useJIT ? nSamples : 0);
+        double totalCompileSec = 0.0;
+        double totalEvalSec = 0.0;
+        std::uint64_t totalCompiles = 0;
+        std::uint64_t totalEvals = 0;
 
+        #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals)
+        {
             #pragma omp for schedule(dynamic)
             for (int i = 0; i < static_cast<int>(population.size()); ++i) {
                 Individual& ind = population[i];
@@ -950,13 +1415,27 @@ private:
                 if (!ind.costValid) {
                     if (config.useJIT) {
                         try {
-                            ind.computeCostJIT(
-                                vars, X_ptrs_.data(), Y, pred, config.simdMode, config.enableFMA);
+                            auto tC = SteadyClock::now();
+                            JIT jit = JIT::compileMSE(ind.ast, vars, config.simdMode, config.enableFMA);
+                            totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                            ++totalCompiles;
+
+                            auto tE = SteadyClock::now();
+                            ind.cost = jit.evalMSE(X_ptrs_.data(), Y.data(), X.size());
+                            totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                            ++totalEvals;
+                            ind.costValid = true;
                         } catch (const std::runtime_error&) {
+                            auto tE = SteadyClock::now();
                             ind.computeCost(X, Y);
+                            totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                            ++totalEvals;
                         }
                     } else {
+                        auto tE = SteadyClock::now();
                         ind.computeCost(X, Y);
+                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        ++totalEvals;
                     }
                 }
 
@@ -971,6 +1450,11 @@ private:
                 ind.dirty = false;
             }
         }
+
+        stats_.jitCompileThreadSec += totalCompileSec;
+        stats_.kernelEvalThreadSec += totalEvalSec;
+        stats_.jitCompilations += totalCompiles;
+        stats_.kernelEvaluations += totalEvals;
     }
 
     void sortIndividuals() {

@@ -24,6 +24,8 @@ public:
     virtual string getString() = 0;
 
     virtual string getIdentifier() = 0;
+    
+    virtual ~BaseNode() = default;
 
     bool isLeafNode() { 
         return isLeaf;
