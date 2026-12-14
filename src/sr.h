@@ -1,0 +1,271 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "ast.h"
+#include "jit.h"
+
+enum class OpType : int {
+    VAR = 0,
+    CONST = 1,
+    // Binarios
+    ADD = 2,
+    SUB = 3,
+    MUL = 4,
+    DIV = 5,
+    POW = 6,
+    // Unarios (Grupo A: Hardware)
+    NEG = 7,
+    ABS = 8,
+    SQUARE = 9,
+    CUBE = 10,
+    SQRT = 11,
+    INV = 12,
+    RELU = 13,
+    // Unarios (Grupo B: Transcendentais)
+    EXP = 14,
+    LOG = 15,
+    SIN = 16,
+    COS = 17,
+    TANH = 18
+};
+
+struct SRConfig {
+    int populationSize = 80;
+    int maxGenerations = 200;
+    int elitismCount = 3;
+    int tournamentSize = 3;
+    int minInitDepth = 1;
+    int maxInitDepth = 4;
+    int maxTreeDepth = 8;
+    int lbfgsMaxIter = 50;
+    int lbfgsHistory = 10;
+    int earlyStopPatience = 0;          // 0 = desabilitado; >0 = para apos N geracoes sem melhora no BIC
+    double mutationRate = 0.25;
+    double hoistMutationProb = 0.25;    // poda: promove um filho para o lugar do pai
+    double subtreeMutationProb = 0.25;  // substitui o no por uma subarvore nova
+    double immigrantRate = 0.10;        // fracao de arvores novas rasas por geracao
+    double parsimonyWeight = 2.0;       // peso da complexidade no criterio BIC
+    double targetCost = 1e-8;
+    bool useJIT = false;
+    SIMDMode simdMode = SIMDMode::AUTO;
+    Precision precision = Precision::F64; // Precision::F64 ou Precision::F32
+    bool mixedPrecision = false;          // true: triagem e sonda L-BFGS em F32, polimento/BIC em F64
+    bool enableFMA = true;
+    bool verbose = true;
+
+    int lbfgsProbeIter = 12;            // iteracoes iniciais de sonda antes de liberar o teto
+    int lbfgsTopK = 16;                 // top-K por MSE inicial que recebem teto completo
+    double lbfgsSkipFactor = 1e4;       // pula L-BFGS se initialMSE > bestCost * lbfgsSkipFactor
+    double lbfgsImproveRatio = 0.075;   // exige >=7.5% de reducao na sonda para continuar ate lbfgsMaxIter
+};
+
+struct SRStats {
+    int generationsRun = 0;
+    double totalSec = 0.0;
+    double simpSec = 0.0;
+    double optSec = 0.0;
+    double fitSec = 0.0;
+    double sortSec = 0.0;
+    double crossSec = 0.0;
+
+    // Tempo acumulado entre threads OpenMP (dividir por num_threads para tempo de parede)
+    double jitCompileThreadSec = 0.0;
+    double kernelEvalThreadSec = 0.0;
+    std::uint64_t jitCompilations = 0;
+    std::uint64_t kernelEvaluations = 0;
+    std::uint64_t lbfgsCalls = 0;
+};
+
+struct NodeSlot {
+    BaseNode** ptr;
+    int depth;
+    int subtreeHeight;
+};
+
+class Individual {
+public:
+    BaseNode* ast = nullptr;
+    double fitness = -std::numeric_limits<double>::infinity();
+    double cost = std::numeric_limits<double>::infinity();
+    int nleafs = 0;
+    int nnodes = 0;
+    int depth = 0;
+    int nconstants = 0;
+    bool dirty = true;
+    bool costValid = false;
+
+    Individual() = default;
+    explicit Individual(BaseNode* root);
+    ~Individual();
+
+    Individual(const Individual& other);
+    Individual(Individual&& other) noexcept;
+    Individual& operator=(const Individual& other);
+    Individual& operator=(Individual&& other) noexcept;
+
+    friend void swap(Individual& a, Individual& b) noexcept;
+
+    double getFitness() const noexcept { return fitness; }
+
+    std::vector<double> getConstants() const;
+    void setConstants(const std::vector<double>& constants);
+    void updateTreeStats();
+
+    // Retorna true se a simplificacao alterou o numero de nos ou constantes
+    bool simplify();
+
+    void computeCost(const std::vector<std::vector<double>>& X,
+                     const std::vector<double>& Y);
+
+    void computeCost(const std::vector<std::vector<float>>& X,
+                     const std::vector<float>& Y);
+
+    void computeCostJIT(const std::vector<std::string>& vars,
+                        const double* const* X_ptrs,
+                        const std::vector<double>& Y,
+                        SIMDMode simdMode = SIMDMode::AUTO,
+                        bool enableFMA = true);
+
+    void computeCostJIT(const std::vector<std::string>& vars,
+                        const float* const* X_ptrs,
+                        const std::vector<float>& Y,
+                        SIMDMode simdMode = SIMDMode::AUTO,
+                        bool enableFMA = true);
+
+    std::vector<NodeSlot> collectSlots();
+
+    static void destroyAST(BaseNode* node) noexcept;
+    static BaseNode* cloneAST(const BaseNode* node);
+
+private:
+    static constexpr double kZeroEps = 1e-12;
+
+    struct LinearTerm {
+        double coeff;
+        BaseNode* expr; // nullptr representa constante pura
+    };
+
+    static std::string canonicalKey(const BaseNode* node);
+    static void extractAddTerms(BaseNode* n, double sign, std::vector<LinearTerm>& terms);
+    static void extractMulFactors(BaseNode* n,
+                                  double& constProd,
+                                  std::vector<BaseNode*>& factors,
+                                  int divLiftDepth = 0);
+    static void simplifyMul(BaseNode*& node, int divLiftDepth = 0);
+    static void collectMulFactorKeysReadOnly(const BaseNode* n, std::vector<std::string>& keys);
+    static void decomposeTermFactors(BaseNode* expr,
+                                     double sign,
+                                     double& coeffOut,
+                                     std::vector<BaseNode*>& mulFactors);
+    static bool tryFactorCommonInAdd(std::vector<LinearTerm>& terms, BaseNode*& outNode);
+    static void simplifyAddSub(BaseNode*& node);
+    static double extractConstSumOnly(const BaseNode* n, double sign = 1.0);
+    static BaseNode* scaleSubtree(BaseNode* n, double factor);
+    static bool simplifyDiv(BaseNode*& node);
+    static void simplifyBottomUp(BaseNode*& node);
+
+    static void collectConstants(const BaseNode* node, std::vector<double>& constants);
+    static void setConstantsRecursive(BaseNode* node,
+                                      const std::vector<double>& constants,
+                                      std::size_t& index);
+    int computeStatsRecursive(BaseNode* node, int currDepth);
+    static int collectSlotsRecursive(BaseNode*& node, int currDepth, std::vector<NodeSlot>& out);
+    static bool simplifyUnary(BaseNode*& node);
+    static bool simplifyPow(BaseNode*& node);
+};
+
+class SymbolicRegression {
+public:
+    // Construtor padrao (entrada FP64; gera buffers FP32 automaticamente se F32/mixed estiver ativo)
+    SymbolicRegression(const std::vector<std::string>& vars,
+                       const std::vector<std::string>& allowedOpStrings,
+                       std::vector<std::vector<double>> X,
+                       std::vector<double> Y,
+                       SRConfig config = {});
+
+    // Construtor nativo FP32 (evita conversao previa no chamador)
+    SymbolicRegression(const std::vector<std::string>& vars,
+                       const std::vector<std::string>& allowedOpStrings,
+                       const std::vector<std::vector<float>>& X,
+                       const std::vector<float>& Y,
+                       SRConfig config = {});
+
+    SymbolicRegression(const SymbolicRegression&) = delete;
+    SymbolicRegression& operator=(const SymbolicRegression&) = delete;
+
+    Individual run();
+
+    const Individual& bestIndividual() const { return population.front(); }
+    const SRStats& stats() const noexcept { return stats_; }
+
+private:
+    SRConfig config;
+    SRStats stats_;
+    std::vector<Individual> population;
+
+    // Dados em precisao dupla (FP64)
+    std::vector<std::vector<double>> X;
+    std::vector<double> Y;
+    std::vector<std::vector<double>> X_cols_f64_;
+    std::vector<const double*> X_ptrs_f64_;
+
+    // Dados em precisao simples (FP32)
+    std::vector<std::vector<float>> X_cols_f32_;
+    std::vector<const float*> X_ptrs_f32_;
+    std::vector<float> Y_f32_;
+
+    std::vector<OpType> allowedBinaryOps_;
+    std::vector<OpType> allowedUnaryOps_;
+    std::vector<std::string> vars;
+
+    bool needsF32Buffers() const noexcept {
+        return config.precision == Precision::F32 || config.mixedPrecision;
+    }
+
+    bool needsF64Buffers() const noexcept {
+        return config.precision == Precision::F64 || config.mixedPrecision || !config.useJIT;
+    }
+
+    Precision screenPrecision() const noexcept {
+        return config.mixedPrecision ? Precision::F32 : config.precision;
+    }
+
+    Precision polishPrecision() const noexcept {
+        return config.mixedPrecision ? Precision::F64 : config.precision;
+    }
+
+    void initCommon(const std::vector<std::string>& allowedOpStrings);
+    void buildSoAFromF64();
+    void buildSoAFromF32(const std::vector<std::vector<float>>& Xf, const std::vector<float>& Yf);
+
+    static std::mt19937& threadRng();
+    void parseOperators(const std::vector<std::string>& opStrings);
+    void initPopulation();
+
+    BaseNode* randomNode(int minDepth, int maxDepth, int currDepth, std::mt19937& rng) const;
+
+    double calculateMSEExact(const Individual& ind,
+                             const std::vector<double>& coeffs,
+                             Precision prec) const;
+
+    void simplifyPopulation();
+    void optimizeCoefficients();
+    void updateFitness();
+    void sortIndividuals();
+    std::size_t tournamentSelection(std::mt19937& rng) const;
+    std::pair<Individual, Individual> crossover(const Individual& p1,
+                                                const Individual& p2,
+                                                std::mt19937& rng) const;
+    void mutate(Individual& ind, std::mt19937& rng) const;
+    void crossPopulation();
+
+    static BaseNode* makeUnaryNode(OpType op, BaseNode* child);
+    static BaseNode* makeBinaryNode(OpType op, BaseNode* a, BaseNode* b);
+};

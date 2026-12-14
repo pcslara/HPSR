@@ -1,8 +1,11 @@
-/build/
+build/
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
 Makefile
-compile_commands.json
 *.o
-*.out
+*.a
+hpsr
+hpsr_bench
+test_jit_modes
+test_srbench_feynman

@@ -1,0 +1,1927 @@
+#include "sr.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+
+#include <omp.h>
+
+#include "lbfgs.h"
+#include "utils.h"
+
+namespace {
+
+inline void toFloatCoeffs(const std::vector<double>& src, std::vector<float>& dst) {
+    dst.resize(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        dst[i] = static_cast<float>(src[i]);
+    }
+}
+
+} // namespace
+
+// =============================================================================
+// Individual
+// =============================================================================
+
+Individual::Individual(BaseNode* root) : ast(root) {
+    updateTreeStats();
+}
+
+Individual::~Individual() {
+    destroyAST(ast);
+}
+
+Individual::Individual(const Individual& other)
+    : ast(cloneAST(other.ast)),
+      fitness(other.fitness),
+      cost(other.cost),
+      nleafs(other.nleafs),
+      nnodes(other.nnodes),
+      depth(other.depth),
+      nconstants(other.nconstants),
+      dirty(other.dirty),
+      costValid(other.costValid) {}
+
+Individual::Individual(Individual&& other) noexcept
+    : ast(other.ast),
+      fitness(other.fitness),
+      cost(other.cost),
+      nleafs(other.nleafs),
+      nnodes(other.nnodes),
+      depth(other.depth),
+      nconstants(other.nconstants),
+      dirty(other.dirty),
+      costValid(other.costValid) {
+    other.ast = nullptr;
+}
+
+Individual& Individual::operator=(const Individual& other) {
+    if (this != &other) {
+        Individual copy(other);
+        swap(*this, copy);
+    }
+    return *this;
+}
+
+Individual& Individual::operator=(Individual&& other) noexcept {
+    if (this != &other) {
+        destroyAST(ast);
+        ast = other.ast;
+        fitness = other.fitness;
+        cost = other.cost;
+        nleafs = other.nleafs;
+        nnodes = other.nnodes;
+        depth = other.depth;
+        nconstants = other.nconstants;
+        dirty = other.dirty;
+        costValid = other.costValid;
+        other.ast = nullptr;
+    }
+    return *this;
+}
+
+void swap(Individual& a, Individual& b) noexcept {
+    using std::swap;
+    swap(a.ast, b.ast);
+    swap(a.fitness, b.fitness);
+    swap(a.cost, b.cost);
+    swap(a.nleafs, b.nleafs);
+    swap(a.nnodes, b.nnodes);
+    swap(a.depth, b.depth);
+    swap(a.nconstants, b.nconstants);
+    swap(a.dirty, b.dirty);
+    swap(a.costValid, b.costValid);
+}
+
+std::vector<double> Individual::getConstants() const {
+    std::vector<double> constants;
+    constants.reserve(static_cast<std::size_t>(nconstants));
+    collectConstants(ast, constants);
+    return constants;
+}
+
+void Individual::setConstants(const std::vector<double>& constants) {
+    std::size_t index = 0;
+    setConstantsRecursive(ast, constants, index);
+}
+
+void Individual::updateTreeStats() {
+    nleafs = 0;
+    nnodes = 0;
+    nconstants = 0;
+    depth = computeStatsRecursive(ast, 0);
+}
+
+bool Individual::simplify() {
+    const int oldNodes = nnodes;
+    const int oldConsts = nconstants;
+    simplifyBottomUp(ast);
+    updateTreeStats();
+    return (nnodes != oldNodes) || (nconstants != oldConsts);
+}
+
+void Individual::computeCost(const std::vector<std::vector<double>>& X,
+                             const std::vector<double>& Y) {
+    const std::size_t n = X.size();
+    double sse = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double pred = ast->avail(X[i]);
+        const double diff = pred - Y[i];
+        sse += diff * diff;
+    }
+    cost = std::isfinite(sse)
+               ? (sse / static_cast<double>(n))
+               : std::numeric_limits<double>::infinity();
+    costValid = true;
+}
+
+void Individual::computeCost(const std::vector<std::vector<float>>& X,
+                             const std::vector<float>& Y) {
+    const std::size_t n = X.size();
+    float sse = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) {
+        const float pred = ast->avail(X[i]);
+        const float diff = pred - Y[i];
+        sse += diff * diff;
+    }
+    cost = std::isfinite(sse)
+               ? static_cast<double>(sse / static_cast<float>(n))
+               : std::numeric_limits<double>::infinity();
+    costValid = true;
+}
+
+void Individual::computeCostJIT(const std::vector<std::string>& vars,
+                                const double* const* X_ptrs,
+                                const std::vector<double>& Y,
+                                SIMDMode simdMode,
+                                bool enableFMA) {
+    JIT jit = JIT::compileMSE(ast, vars, simdMode, enableFMA, false, Precision::F64);
+    cost = jit.evalMSE(X_ptrs, Y.data(), Y.size());
+    costValid = true;
+}
+
+void Individual::computeCostJIT(const std::vector<std::string>& vars,
+                                const float* const* X_ptrs,
+                                const std::vector<float>& Y,
+                                SIMDMode simdMode,
+                                bool enableFMA) {
+    JIT jit = JIT::compileMSE(ast, vars, simdMode, enableFMA, false, Precision::F32);
+    cost = static_cast<double>(jit.evalMSE(X_ptrs, Y.data(), Y.size()));
+    costValid = true;
+}
+
+std::vector<NodeSlot> Individual::collectSlots() {
+    std::vector<NodeSlot> slots;
+    slots.reserve(static_cast<std::size_t>(nnodes));
+    collectSlotsRecursive(ast, 0, slots);
+    return slots;
+}
+
+void Individual::destroyAST(BaseNode* node) noexcept {
+    if (!node) return;
+    if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
+        BaseNode* l = bin->left;
+        BaseNode* r = bin->right;
+        bin->left = nullptr;
+        bin->right = nullptr;
+        destroyAST(l);
+        destroyAST(r);
+    } else if (auto* un = dynamic_cast<UnaryNode*>(node)) {
+        BaseNode* c = un->child;
+        un->child = nullptr;
+        destroyAST(c);
+    }
+    delete node;
+}
+
+BaseNode* Individual::cloneAST(const BaseNode* node) {
+    if (!node) return nullptr;
+
+    if (auto* n = dynamic_cast<const AddNode*>(node))    return new AddNode(cloneAST(n->left), cloneAST(n->right));
+    if (auto* n = dynamic_cast<const SubNode*>(node))    return new SubNode(cloneAST(n->left), cloneAST(n->right));
+    if (auto* n = dynamic_cast<const MulNode*>(node))    return new MulNode(cloneAST(n->left), cloneAST(n->right));
+    if (auto* n = dynamic_cast<const DivNode*>(node))    return new DivNode(cloneAST(n->left), cloneAST(n->right));
+    if (auto* n = dynamic_cast<const PowNode*>(node))    return new PowNode(cloneAST(n->left), cloneAST(n->right));
+
+    if (auto* n = dynamic_cast<const NegNode*>(node))    return new NegNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const AbsNode*>(node))    return new AbsNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const SquareNode*>(node)) return new SquareNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const CubeNode*>(node))   return new CubeNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const SqrtNode*>(node))   return new SqrtNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const InvNode*>(node))    return new InvNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const ReluNode*>(node))   return new ReluNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const ExpNode*>(node))    return new ExpNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const LogNode*>(node))    return new LogNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const SinNode*>(node))    return new SinNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const CosNode*>(node))    return new CosNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const TanhNode*>(node))   return new TanhNode(cloneAST(n->child));
+
+    if (auto* n = dynamic_cast<const VariableNode*>(node)) return new VariableNode(n->id);
+    if (auto* n = dynamic_cast<const ConstantNode*>(node)) return new ConstantNode(n->value, n->id);
+    throw std::runtime_error("Unsupported AST node type in cloneAST");
+}
+
+std::string Individual::canonicalKey(const BaseNode* node) {
+    if (!node) return "";
+    if (auto* v = dynamic_cast<const VariableNode*>(node)) {
+        return "V" + std::to_string(v->id);
+    }
+    if (auto* c = dynamic_cast<const ConstantNode*>(node)) {
+        return "C" + std::to_string(c->value);
+    }
+    if (auto* n = dynamic_cast<const AddNode*>(node)) {
+        std::string a = canonicalKey(n->left);
+        std::string b = canonicalKey(n->right);
+        if (b < a) std::swap(a, b);
+        return "(+" + a + "," + b + ")";
+    }
+    if (auto* n = dynamic_cast<const MulNode*>(node)) {
+        std::string a = canonicalKey(n->left);
+        std::string b = canonicalKey(n->right);
+        if (b < a) std::swap(a, b);
+        return "(*" + a + "," + b + ")";
+    }
+    if (auto* n = dynamic_cast<const SubNode*>(node)) {
+        return "(-" + canonicalKey(n->left) + "," + canonicalKey(n->right) + ")";
+    }
+    if (auto* n = dynamic_cast<const DivNode*>(node)) {
+        return "(/" + canonicalKey(n->left) + "," + canonicalKey(n->right) + ")";
+    }
+    if (auto* n = dynamic_cast<const PowNode*>(node)) {
+        return "(^" + canonicalKey(n->left) + "," + canonicalKey(n->right) + ")";
+    }
+    if (auto* un = dynamic_cast<const UnaryNode*>(node)) {
+        return "(" + un->getIdentifier() + "(" + canonicalKey(un->child) + "))";
+    }
+    return node->getString();
+}
+
+bool Individual::simplifyUnary(BaseNode*& node) {
+    auto* un = dynamic_cast<UnaryNode*>(node);
+    if (!un || !un->child) return false;
+
+    // 1) Constant folding generico para qualquer unario
+    if (auto* c = dynamic_cast<ConstantNode*>(un->child)) {
+        const double val = un->operate(c->value);
+        if (std::isfinite(val)) {
+            destroyAST(node);
+            node = new ConstantNode(val, -1);
+            return true;
+        }
+        return false;
+    }
+
+    auto replaceWithGrandchild = [&](UnaryNode* outer, UnaryNode* inner) {
+        BaseNode* kept = inner->child;
+        inner->child = nullptr;
+        outer->child = nullptr;
+        delete inner;
+        delete outer;
+        node = kept;
+    };
+
+    auto unwrapInner = [&](UnaryNode* outer, UnaryNode* inner) {
+        BaseNode* innerChild = inner->child;
+        inner->child = nullptr;
+        delete inner;
+        outer->child = innerChild;
+    };
+
+    // 2) Identidades seguras em todo o dominio real
+    if (dynamic_cast<NegNode*>(un)) {
+        if (auto* inner = dynamic_cast<NegNode*>(un->child)) {
+            replaceWithGrandchild(un, inner); // neg(neg(x)) -> x
+            return true;
+        }
+    } else if (dynamic_cast<InvNode*>(un)) {
+        if (auto* inner = dynamic_cast<InvNode*>(un->child)) {
+            replaceWithGrandchild(un, inner); // inv(inv(x)) -> x
+            return true;
+        }
+    } else if (dynamic_cast<AbsNode*>(un)) {
+        if (dynamic_cast<AbsNode*>(un->child) ||
+            dynamic_cast<SquareNode*>(un->child) ||
+            dynamic_cast<ExpNode*>(un->child)) {
+            BaseNode* kept = un->child;
+            un->child = nullptr;
+            delete un;
+            node = kept;
+            return true;
+        }
+        if (auto* inner = dynamic_cast<NegNode*>(un->child)) {
+            unwrapInner(un, inner); // abs(neg(x)) -> abs(x)
+            return true;
+        }
+    } else if (dynamic_cast<SquareNode*>(un)) {
+        if (auto* inner = dynamic_cast<NegNode*>(un->child)) {
+            unwrapInner(un, inner); // square(neg(x)) -> square(x)
+            return true;
+        }
+        if (auto* inner = dynamic_cast<AbsNode*>(un->child)) {
+            unwrapInner(un, inner); // square(abs(x)) -> square(x)
+            return true;
+        }
+    } else if (dynamic_cast<ReluNode*>(un)) {
+        if (dynamic_cast<ReluNode*>(un->child)) {
+            BaseNode* kept = un->child;
+            un->child = nullptr;
+            delete un;
+            node = kept;
+            return true;
+        }
+    } else if (dynamic_cast<LogNode*>(un)) {
+        if (auto* inner = dynamic_cast<ExpNode*>(un->child)) {
+            replaceWithGrandchild(un, inner); // log(exp(x)) -> x
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Individual::simplifyPow(BaseNode*& node) {
+    auto* p = dynamic_cast<PowNode*>(node);
+    if (!p) return false;
+
+    auto* lc = dynamic_cast<ConstantNode*>(p->left);
+    auto* rc = dynamic_cast<ConstantNode*>(p->right);
+
+    if (lc && rc) {
+        const double val = p->operate(lc->value, rc->value);
+        if (std::isfinite(val)) {
+            destroyAST(node);
+            node = new ConstantNode(val, -1);
+            return true;
+        }
+        return false;
+    }
+
+    if (rc) {
+        const double e = rc->value;
+        if (std::abs(e) <= kZeroEps) {
+            destroyAST(node);
+            node = new ConstantNode(1.0, -1);
+            return true;
+        }
+        if (std::abs(e - 1.0) <= kZeroEps) {
+            BaseNode* kept = p->left;
+            p->left = nullptr;
+            destroyAST(node);
+            node = kept;
+            return true;
+        }
+        // Rebaixa potencias inteiras pequenas para operadores de hardware
+        if (std::abs(e - 2.0) <= kZeroEps) {
+            BaseNode* base = p->left;
+            p->left = nullptr;
+            destroyAST(node);
+            node = new SquareNode(base);
+            simplifyUnary(node);
+            return true;
+        }
+        if (std::abs(e - 3.0) <= kZeroEps) {
+            BaseNode* base = p->left;
+            p->left = nullptr;
+            destroyAST(node);
+            node = new CubeNode(base);
+            simplifyUnary(node);
+            return true;
+        }
+        if (std::abs(e + 1.0) <= kZeroEps) {
+            BaseNode* base = p->left;
+            p->left = nullptr;
+            destroyAST(node);
+            node = new InvNode(base);
+            simplifyUnary(node);
+            return true;
+        }
+    }
+
+    if (lc && std::abs(lc->value - 1.0) <= kZeroEps) {
+        destroyAST(node);
+        node = new ConstantNode(1.0, -1);
+        return true;
+    }
+    return false;
+}
+
+void Individual::extractAddTerms(BaseNode* n, double sign, std::vector<LinearTerm>& terms) {
+    if (auto* a = dynamic_cast<AddNode*>(n)) {
+        BaseNode* l = a->left;
+        BaseNode* r = a->right;
+        a->left = nullptr;
+        a->right = nullptr;
+        delete a;
+        extractAddTerms(l, sign, terms);
+        extractAddTerms(r, sign, terms);
+    } else if (auto* s = dynamic_cast<SubNode*>(n)) {
+        BaseNode* l = s->left;
+        BaseNode* r = s->right;
+        s->left = nullptr;
+        s->right = nullptr;
+        delete s;
+        extractAddTerms(l, sign, terms);
+        extractAddTerms(r, -sign, terms);
+    } else if (auto* c = dynamic_cast<ConstantNode*>(n)) {
+        terms.push_back({sign * c->value, nullptr});
+        delete c;
+    } else if (auto* m = dynamic_cast<MulNode*>(n)) {
+        if (auto* lc = dynamic_cast<ConstantNode*>(m->left)) {
+            double v = lc->value;
+            BaseNode* rest = m->right;
+            m->left = nullptr;
+            m->right = nullptr;
+            delete lc;
+            delete m;
+            terms.push_back({sign * v, rest});
+        } else if (auto* rc = dynamic_cast<ConstantNode*>(m->right)) {
+            double v = rc->value;
+            BaseNode* rest = m->left;
+            m->left = nullptr;
+            m->right = nullptr;
+            delete rc;
+            delete m;
+            terms.push_back({sign * v, rest});
+        } else {
+            terms.push_back({sign, m});
+        }
+    } else {
+        terms.push_back({sign, n});
+    }
+}
+
+void Individual::extractMulFactors(BaseNode* n,
+                                   double& constProd,
+                                   std::vector<BaseNode*>& factors,
+                                   int divLiftDepth) {
+    if (auto* m = dynamic_cast<MulNode*>(n)) {
+        BaseNode* l = m->left;
+        BaseNode* r = m->right;
+        m->left = nullptr;
+        m->right = nullptr;
+        delete m;
+        extractMulFactors(l, constProd, factors, divLiftDepth);
+        extractMulFactors(r, constProd, factors, divLiftDepth);
+    } else if (auto* c = dynamic_cast<ConstantNode*>(n)) {
+        constProd *= c->value;
+        delete c;
+    } else if (divLiftDepth < 1) {
+        if (auto* d = dynamic_cast<DivNode*>(n)) {
+            if (auto* numC = dynamic_cast<ConstantNode*>(d->left)) {
+                const double cVal = numC->value;
+                BaseNode* den = d->right;
+                d->left = nullptr;
+                d->right = nullptr;
+                delete d;
+                delete numC;
+                constProd *= cVal;
+                factors.push_back(new DivNode(new ConstantNode(1.0, -1), den));
+                return;
+            }
+        }
+        factors.push_back(n);
+    } else {
+        factors.push_back(n);
+    }
+}
+
+void Individual::simplifyMul(BaseNode*& node, int divLiftDepth) {
+    double constProd = 1.0;
+    std::vector<BaseNode*> factors;
+    extractMulFactors(node, constProd, factors, divLiftDepth);
+
+    if (!std::isfinite(constProd)) {
+        for (BaseNode* f : factors) destroyAST(f);
+        node = new ConstantNode(std::numeric_limits<double>::quiet_NaN(), -1);
+        return;
+    }
+    if (std::abs(constProd) <= kZeroEps) {
+        for (BaseNode* f : factors) destroyAST(f);
+        node = new ConstantNode(0.0, -1);
+        return;
+    }
+    if (factors.empty()) {
+        node = new ConstantNode(constProd, -1);
+        return;
+    }
+
+    // Se houver exatamente um (1.0 / den) e constProd != 1, dobra constProd direto no numerador
+    if (std::abs(constProd - 1.0) > kZeroEps && factors.size() == 1) {
+        if (auto* d = dynamic_cast<DivNode*>(factors[0])) {
+            if (auto* oneC = dynamic_cast<ConstantNode*>(d->left)) {
+                if (std::abs(oneC->value - 1.0) <= kZeroEps) {
+                    BaseNode* den = d->right;
+                    d->left = nullptr;
+                    d->right = nullptr;
+                    delete d;
+                    delete oneC;
+                    node = new DivNode(new ConstantNode(constProd, -1), den);
+                    return;
+                }
+            }
+        }
+    }
+
+    std::vector<std::pair<std::string, BaseNode*>> keyed;
+    keyed.reserve(factors.size());
+    for (BaseNode* f : factors) {
+        keyed.emplace_back(canonicalKey(f), f);
+    }
+    std::sort(keyed.begin(), keyed.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    BaseNode* acc = keyed[0].second;
+    for (std::size_t i = 1; i < keyed.size(); ++i) {
+        acc = new MulNode(acc, keyed[i].second);
+    }
+    if (std::abs(constProd - 1.0) > kZeroEps) {
+        acc = new MulNode(new ConstantNode(constProd, -1), acc);
+    }
+    node = acc;
+}
+
+void Individual::collectMulFactorKeysReadOnly(const BaseNode* n, std::vector<std::string>& keys) {
+    if (!n) return;
+    if (auto* m = dynamic_cast<const MulNode*>(n)) {
+        collectMulFactorKeysReadOnly(m->left, keys);
+        collectMulFactorKeysReadOnly(m->right, keys);
+    } else if (dynamic_cast<const ConstantNode*>(n)) {
+        return;
+    } else {
+        keys.push_back(canonicalKey(n));
+    }
+}
+
+void Individual::decomposeTermFactors(BaseNode* expr,
+                                      double sign,
+                                      double& coeffOut,
+                                      std::vector<BaseNode*>& mulFactors) {
+    coeffOut = sign;
+    mulFactors.clear();
+
+    double cMul = 1.0;
+    std::vector<BaseNode*> rawFactors;
+    extractMulFactors(expr, cMul, rawFactors, 1);
+    coeffOut *= cMul;
+    mulFactors = std::move(rawFactors);
+}
+
+bool Individual::tryFactorCommonInAdd(std::vector<LinearTerm>& terms, BaseNode*& outNode) {
+    thread_local int factorDepth = 0;
+    if (factorDepth >= 2 || terms.size() < 2) return false;
+
+    // Passo 1 (somente leitura): verifica se ha fator comum sem destruir os nos de `terms`
+    std::unordered_map<std::string, int> freq;
+    for (const auto& t : terms) {
+        if (!t.expr) return false;
+        std::vector<std::string> keys;
+        collectMulFactorKeysReadOnly(t.expr, keys);
+        std::unordered_set<std::string> seenInTerm(keys.begin(), keys.end());
+        for (const auto& k : seenInTerm) {
+            ++freq[k];
+        }
+    }
+
+    std::string bestKey;
+    int bestCount = 1;
+    for (const auto& kv : freq) {
+        if (kv.second > bestCount) {
+            bestCount = kv.second;
+            bestKey = kv.first;
+        }
+    }
+
+    if (bestCount < 2 || bestKey.empty()) {
+        return false;
+    }
+
+    // Passo 2: consome ownership dos termos apenas quando a fatoracao sera aplicada
+    struct TermDecomp {
+        double coeff;
+        std::vector<std::pair<std::string, BaseNode*>> factors;
+    };
+
+    const std::size_t m = terms.size();
+    std::vector<TermDecomp> decomp(m);
+    for (std::size_t i = 0; i < m; ++i) {
+        double c = 1.0;
+        std::vector<BaseNode*> fs;
+        BaseNode* ownedExpr = terms[i].expr;
+        terms[i].expr = nullptr;
+        decomposeTermFactors(ownedExpr, terms[i].coeff, c, fs);
+        decomp[i].coeff = c;
+        decomp[i].factors.reserve(fs.size());
+        for (BaseNode* f : fs) {
+            decomp[i].factors.emplace_back(canonicalKey(f), f);
+        }
+        std::sort(decomp[i].factors.begin(), decomp[i].factors.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+    terms.clear();
+
+    BaseNode* commonFactor = nullptr;
+    std::vector<BaseNode*> factoredTerms;
+    std::vector<BaseNode*> remainingTerms;
+
+    for (auto& td : decomp) {
+        bool hasCommon = false;
+        std::vector<BaseNode*> otherFactors;
+        otherFactors.reserve(td.factors.size());
+
+        for (auto& kv : td.factors) {
+            if (!hasCommon && kv.first == bestKey) {
+                hasCommon = true;
+                if (!commonFactor) {
+                    commonFactor = kv.second;
+                } else {
+                    destroyAST(kv.second);
+                }
+            } else {
+                otherFactors.push_back(kv.second);
+            }
+        }
+
+        BaseNode* built = new ConstantNode(td.coeff, -1);
+        for (BaseNode* of : otherFactors) {
+            built = new MulNode(built, of);
+        }
+        if (hasCommon) {
+            factoredTerms.push_back(built);
+        } else {
+            remainingTerms.push_back(built);
+        }
+    }
+
+    BaseNode* sumFactored = factoredTerms[0];
+    for (std::size_t i = 1; i < factoredTerms.size(); ++i) {
+        sumFactored = new AddNode(sumFactored, factoredTerms[i]);
+    }
+
+    BaseNode* result = new MulNode(commonFactor, sumFactored);
+    for (BaseNode* rt : remainingTerms) {
+        result = new AddNode(result, rt);
+    }
+
+    ++factorDepth;
+    simplifyBottomUp(result);
+    --factorDepth;
+
+    outNode = result;
+    return true;
+}
+
+void Individual::simplifyAddSub(BaseNode*& node) {
+    std::vector<LinearTerm> terms;
+    extractAddTerms(node, 1.0, terms);
+
+    double constSum = 0.0;
+    std::vector<std::pair<std::string, LinearTerm>> grouped;
+    std::unordered_map<std::string, std::size_t> keyToIdx;
+
+    for (auto& t : terms) {
+        if (!t.expr) {
+            constSum += t.coeff;
+            continue;
+        }
+        std::string key = canonicalKey(t.expr);
+        auto it = keyToIdx.find(key);
+        if (it != keyToIdx.end()) {
+            grouped[it->second].second.coeff += t.coeff;
+            destroyAST(t.expr);
+        } else {
+            keyToIdx.emplace(key, grouped.size());
+            grouped.emplace_back(std::move(key), t);
+        }
+    }
+
+    if (!std::isfinite(constSum)) {
+        for (auto& kv : grouped) destroyAST(kv.second.expr);
+        node = new ConstantNode(std::numeric_limits<double>::quiet_NaN(), -1);
+        return;
+    }
+
+    std::sort(grouped.begin(), grouped.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    std::vector<LinearTerm> activeTerms;
+    activeTerms.reserve(grouped.size() + 1);
+
+    for (auto& kv : grouped) {
+        double c = kv.second.coeff;
+        BaseNode* expr = kv.second.expr;
+        if (!std::isfinite(c)) {
+            destroyAST(expr);
+            for (auto& at : activeTerms) destroyAST(at.expr);
+            node = new ConstantNode(std::numeric_limits<double>::quiet_NaN(), -1);
+            return;
+        }
+        if (std::abs(c) <= kZeroEps) {
+            destroyAST(expr);
+            continue;
+        }
+        activeTerms.push_back({c, expr});
+    }
+
+    if (std::abs(constSum) > kZeroEps) {
+        activeTerms.push_back({constSum, new ConstantNode(1.0, -1)});
+    }
+
+    if (activeTerms.empty()) {
+        node = new ConstantNode(0.0, -1);
+        return;
+    }
+
+    if (activeTerms.size() >= 2) {
+        BaseNode* factoredNode = nullptr;
+        if (tryFactorCommonInAdd(activeTerms, factoredNode)) {
+            node = factoredNode;
+            return;
+        }
+    }
+
+    std::vector<BaseNode*> addends;
+    addends.reserve(activeTerms.size());
+    for (auto& at : activeTerms) {
+        if (auto* oneC = dynamic_cast<ConstantNode*>(at.expr)) {
+            if (std::abs(oneC->value - 1.0) <= kZeroEps) {
+                oneC->value = at.coeff;
+                addends.push_back(oneC);
+                continue;
+            }
+        }
+        if (std::abs(at.coeff - 1.0) <= kZeroEps) {
+            addends.push_back(at.expr);
+        } else {
+            addends.push_back(new MulNode(new ConstantNode(at.coeff, -1), at.expr));
+        }
+    }
+
+    BaseNode* acc = addends[0];
+    for (std::size_t i = 1; i < addends.size(); ++i) {
+        acc = new AddNode(acc, addends[i]);
+    }
+    node = acc;
+}
+
+double Individual::extractConstSumOnly(const BaseNode* n, double sign) {
+    if (!n) return 0.0;
+    if (auto* c = dynamic_cast<const ConstantNode*>(n)) {
+        return sign * c->value;
+    }
+    if (auto* a = dynamic_cast<const AddNode*>(n)) {
+        return extractConstSumOnly(a->left, sign) + extractConstSumOnly(a->right, sign);
+    }
+    if (auto* s = dynamic_cast<const SubNode*>(n)) {
+        return extractConstSumOnly(s->left, sign) - extractConstSumOnly(s->right, sign);
+    }
+    return 0.0;
+}
+
+BaseNode* Individual::scaleSubtree(BaseNode* n, double factor) {
+    if (!n) return nullptr;
+    if (std::abs(factor - 1.0) <= kZeroEps) {
+        return n;
+    }
+    if (auto* c = dynamic_cast<ConstantNode*>(n)) {
+        c->value *= factor;
+        return c;
+    }
+    if (auto* a = dynamic_cast<AddNode*>(n)) {
+        a->left = scaleSubtree(a->left, factor);
+        a->right = scaleSubtree(a->right, factor);
+        return a;
+    }
+    if (auto* s = dynamic_cast<SubNode*>(n)) {
+        s->left = scaleSubtree(s->left, factor);
+        s->right = scaleSubtree(s->right, factor);
+        return s;
+    }
+    return new MulNode(new ConstantNode(factor, -1), n);
+}
+
+bool Individual::simplifyDiv(BaseNode*& node) {
+    auto* div = dynamic_cast<DivNode*>(node);
+    if (!div) return false;
+
+    auto* lc = dynamic_cast<ConstantNode*>(div->left);
+    auto* rc = dynamic_cast<ConstantNode*>(div->right);
+
+    if (lc && rc) {
+        const double val = div->operate(lc->value, rc->value);
+        if (std::isfinite(val)) {
+            destroyAST(node);
+            node = new ConstantNode(val, -1);
+            return true;
+        }
+        return false;
+    }
+
+    if (lc && std::abs(lc->value) <= kZeroEps) {
+        destroyAST(node);
+        node = new ConstantNode(0.0, -1);
+        return true;
+    }
+
+    if (rc && std::abs(rc->value - 1.0) <= kZeroEps) {
+        BaseNode* kept = div->left;
+        div->left = nullptr;
+        destroyAST(node);
+        node = kept;
+        return true;
+    }
+
+    if (canonicalKey(div->left) == canonicalKey(div->right)) {
+        destroyAST(node);
+        node = new ConstantNode(1.0, -1);
+        return true;
+    }
+
+    const double denConst = extractConstSumOnly(div->right, 1.0);
+    if (std::isfinite(denConst) && std::abs(denConst) > 1e-4 && std::abs(denConst) < 1e6) {
+        const double invScale = 1.0 / denConst;
+        if (std::isfinite(invScale) && std::abs(invScale - 1.0) > 1e-6) {
+            BaseNode* num = div->left;
+            BaseNode* den = div->right;
+            div->left = nullptr;
+            div->right = nullptr;
+            delete div;
+
+            BaseNode* scaledNum = scaleSubtree(num, invScale);
+            BaseNode* scaledDen = scaleSubtree(den, invScale);
+            node = new DivNode(scaledNum, scaledDen);
+
+            if (auto* newDiv = dynamic_cast<DivNode*>(node)) {
+                simplifyBottomUp(newDiv->left);
+                simplifyBottomUp(newDiv->right);
+                auto* nlc = dynamic_cast<ConstantNode*>(newDiv->left);
+                auto* nrc = dynamic_cast<ConstantNode*>(newDiv->right);
+                if (nlc && nrc && std::isfinite(newDiv->operate(nlc->value, nrc->value))) {
+                    const double v = newDiv->operate(nlc->value, nrc->value);
+                    destroyAST(node);
+                    node = new ConstantNode(v, -1);
+                }
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void Individual::simplifyBottomUp(BaseNode*& node) {
+    if (!node) return;
+
+    if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
+        simplifyBottomUp(bin->left);
+        simplifyBottomUp(bin->right);
+
+        if (dynamic_cast<MulNode*>(bin)) {
+            simplifyMul(node);
+            return;
+        }
+        if (dynamic_cast<AddNode*>(bin) || dynamic_cast<SubNode*>(bin)) {
+            simplifyAddSub(node);
+            return;
+        }
+        if (dynamic_cast<DivNode*>(bin)) {
+            simplifyDiv(node);
+            return;
+        }
+        if (dynamic_cast<PowNode*>(bin)) {
+            simplifyPow(node);
+            return;
+        }
+    } else if (auto* un = dynamic_cast<UnaryNode*>(node)) {
+        simplifyBottomUp(un->child);
+        simplifyUnary(node);
+    }
+}
+
+void Individual::collectConstants(const BaseNode* node, std::vector<double>& constants) {
+    if (!node) return;
+    if (auto* bin = dynamic_cast<const BinaryNode*>(node)) {
+        collectConstants(bin->left, constants);
+        collectConstants(bin->right, constants);
+    } else if (auto* un = dynamic_cast<const UnaryNode*>(node)) {
+        collectConstants(un->child, constants);
+    } else if (auto* c = dynamic_cast<const ConstantNode*>(node)) {
+        constants.push_back(c->value);
+    }
+}
+
+void Individual::setConstantsRecursive(BaseNode* node,
+                                       const std::vector<double>& constants,
+                                       std::size_t& index) {
+    if (!node) return;
+    if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
+        setConstantsRecursive(bin->left, constants, index);
+        setConstantsRecursive(bin->right, constants, index);
+    } else if (auto* un = dynamic_cast<UnaryNode*>(node)) {
+        setConstantsRecursive(un->child, constants, index);
+    } else if (auto* c = dynamic_cast<ConstantNode*>(node)) {
+        if (index < constants.size()) {
+            c->value = constants[index];
+            c->id = static_cast<int>(index);
+            ++index;
+        }
+    }
+}
+
+int Individual::computeStatsRecursive(BaseNode* node, int currDepth) {
+    if (!node) return currDepth;
+    ++nnodes;
+    if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
+        int dl = computeStatsRecursive(bin->left, currDepth + 1);
+        int dr = computeStatsRecursive(bin->right, currDepth + 1);
+        return std::max(dl, dr);
+    }
+    if (auto* un = dynamic_cast<UnaryNode*>(node)) {
+        return computeStatsRecursive(un->child, currDepth + 1);
+    }
+    ++nleafs;
+    if (auto* c = dynamic_cast<ConstantNode*>(node)) {
+        c->id = nconstants++;
+    }
+    return currDepth;
+}
+
+int Individual::collectSlotsRecursive(BaseNode*& node, int currDepth, std::vector<NodeSlot>& out) {
+    if (!node) return 0;
+    const std::size_t idx = out.size();
+    out.push_back({&node, currDepth, 0});
+
+    int h = 0;
+    if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
+        int hl = collectSlotsRecursive(bin->left, currDepth + 1, out);
+        int hr = collectSlotsRecursive(bin->right, currDepth + 1, out);
+        h = 1 + std::max(hl, hr);
+    } else if (auto* un = dynamic_cast<UnaryNode*>(node)) {
+        h = 1 + collectSlotsRecursive(un->child, currDepth + 1, out);
+    }
+    out[idx].subtreeHeight = h;
+    return h;
+}
+
+// =============================================================================
+// SymbolicRegression
+// =============================================================================
+
+SymbolicRegression::SymbolicRegression(const std::vector<std::string>& vars,
+                                       const std::vector<std::string>& allowedOpStrings,
+                                       std::vector<std::vector<double>> X,
+                                       std::vector<double> Y,
+                                       SRConfig config)
+    : config(config), X(std::move(X)), Y(std::move(Y)), vars(vars) {
+    if (this->X.empty() || this->X.size() != this->Y.size()) {
+        throw std::invalid_argument("Dataset X/Y is empty or mismatched.");
+    }
+    if (this->vars.empty()) {
+        throw std::invalid_argument("Variables list cannot be empty.");
+    }
+    for (const auto& row : this->X) {
+        if (row.size() < this->vars.size()) {
+            throw std::invalid_argument("Dataset row has fewer columns than vars.");
+        }
+    }
+
+    buildSoAFromF64();
+    initCommon(allowedOpStrings);
+}
+
+SymbolicRegression::SymbolicRegression(const std::vector<std::string>& vars,
+                                       const std::vector<std::string>& allowedOpStrings,
+                                       const std::vector<std::vector<float>>& Xf,
+                                       const std::vector<float>& Yf,
+                                       SRConfig config)
+    : config(config), vars(vars) {
+    if (Xf.empty() || Xf.size() != Yf.size()) {
+        throw std::invalid_argument("Dataset X/Y is empty or mismatched.");
+    }
+    if (this->vars.empty()) {
+        throw std::invalid_argument("Variables list cannot be empty.");
+    }
+    for (const auto& row : Xf) {
+        if (row.size() < this->vars.size()) {
+            throw std::invalid_argument("Dataset row has fewer columns than vars.");
+        }
+    }
+
+    if (!this->config.mixedPrecision) {
+        this->config.precision = Precision::F32;
+    }
+
+    buildSoAFromF32(Xf, Yf);
+    initCommon(allowedOpStrings);
+}
+
+void SymbolicRegression::initCommon(const std::vector<std::string>& allowedOpStrings) {
+    if (config.populationSize < 2) {
+        throw std::invalid_argument("Population size must be at least 2.");
+    }
+
+    config.elitismCount = std::clamp(config.elitismCount, 0, config.populationSize);
+    config.tournamentSize = std::clamp(config.tournamentSize, 1, config.populationSize);
+    config.minInitDepth = std::max(0, config.minInitDepth);
+    config.maxInitDepth = std::max(config.minInitDepth, config.maxInitDepth);
+    config.maxTreeDepth = std::max(config.maxInitDepth, config.maxTreeDepth);
+
+    if (config.useJIT) {
+        (void)JIT::cpuSupportsAVX2FMA();
+        (void)JIT::cpuSupportsAVX512F();
+        #pragma omp parallel
+        {
+            (void)JIT::threadArena();
+        }
+    }
+
+    parseOperators(allowedOpStrings);
+    initPopulation();
+}
+
+void SymbolicRegression::buildSoAFromF64() {
+    const std::size_t nSamples = X.size();
+    const std::size_t nVars = vars.size();
+
+    if (needsF64Buffers()) {
+        X_cols_f64_.assign(nVars, std::vector<double>(nSamples));
+        X_ptrs_f64_.resize(nVars);
+        for (std::size_t j = 0; j < nVars; ++j) {
+            for (std::size_t i = 0; i < nSamples; ++i) {
+                X_cols_f64_[j][i] = X[i][j];
+            }
+            X_ptrs_f64_[j] = X_cols_f64_[j].data();
+        }
+    }
+
+    if (needsF32Buffers()) {
+        X_cols_f32_.assign(nVars, std::vector<float>(nSamples));
+        X_ptrs_f32_.resize(nVars);
+        for (std::size_t j = 0; j < nVars; ++j) {
+            for (std::size_t i = 0; i < nSamples; ++i) {
+                X_cols_f32_[j][i] = static_cast<float>(X[i][j]);
+            }
+            X_ptrs_f32_[j] = X_cols_f32_[j].data();
+        }
+        Y_f32_.resize(nSamples);
+        for (std::size_t i = 0; i < nSamples; ++i) {
+            Y_f32_[i] = static_cast<float>(Y[i]);
+        }
+    }
+}
+
+void SymbolicRegression::buildSoAFromF32(const std::vector<std::vector<float>>& Xf,
+                                         const std::vector<float>& Yf) {
+    const std::size_t nSamples = Xf.size();
+    const std::size_t nVars = vars.size();
+
+    X.assign(nSamples, std::vector<double>(nVars));
+    Y.resize(nSamples);
+    for (std::size_t i = 0; i < nSamples; ++i) {
+        Y[i] = static_cast<double>(Yf[i]);
+        for (std::size_t j = 0; j < nVars; ++j) {
+            X[i][j] = static_cast<double>(Xf[i][j]);
+        }
+    }
+
+    if (needsF32Buffers()) {
+        X_cols_f32_.assign(nVars, std::vector<float>(nSamples));
+        X_ptrs_f32_.resize(nVars);
+        for (std::size_t j = 0; j < nVars; ++j) {
+            for (std::size_t i = 0; i < nSamples; ++i) {
+                X_cols_f32_[j][i] = Xf[i][j];
+            }
+            X_ptrs_f32_[j] = X_cols_f32_[j].data();
+        }
+        Y_f32_ = Yf;
+    }
+
+    if (needsF64Buffers()) {
+        X_cols_f64_.assign(nVars, std::vector<double>(nSamples));
+        X_ptrs_f64_.resize(nVars);
+        for (std::size_t j = 0; j < nVars; ++j) {
+            for (std::size_t i = 0; i < nSamples; ++i) {
+                X_cols_f64_[j][i] = X[i][j];
+            }
+            X_ptrs_f64_[j] = X_cols_f64_[j].data();
+        }
+    }
+}
+
+std::mt19937& SymbolicRegression::threadRng() {
+    thread_local std::mt19937 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{
+            rd(), rd(),
+            static_cast<unsigned int>(omp_get_thread_num()),
+            static_cast<unsigned int>(
+                std::chrono::steady_clock::now().time_since_epoch().count())
+        };
+        return std::mt19937(seq);
+    }());
+    return rng;
+}
+
+void SymbolicRegression::parseOperators(const std::vector<std::string>& opStrings) {
+    allowedBinaryOps_.clear();
+    allowedUnaryOps_.clear();
+
+    for (const auto& op : opStrings) {
+        if (op == "+")                      allowedBinaryOps_.push_back(OpType::ADD);
+        else if (op == "-")                 allowedBinaryOps_.push_back(OpType::SUB);
+        else if (op == "*")                 allowedBinaryOps_.push_back(OpType::MUL);
+        else if (op == "/")                 allowedBinaryOps_.push_back(OpType::DIV);
+        else if (op == "^" || op == "pow")  allowedBinaryOps_.push_back(OpType::POW);
+        else if (op == "neg")               allowedUnaryOps_.push_back(OpType::NEG);
+        else if (op == "abs")               allowedUnaryOps_.push_back(OpType::ABS);
+        else if (op == "square")            allowedUnaryOps_.push_back(OpType::SQUARE);
+        else if (op == "cube")              allowedUnaryOps_.push_back(OpType::CUBE);
+        else if (op == "sqrt")              allowedUnaryOps_.push_back(OpType::SQRT);
+        else if (op == "inv")               allowedUnaryOps_.push_back(OpType::INV);
+        else if (op == "relu")              allowedUnaryOps_.push_back(OpType::RELU);
+        else if (op == "exp")               allowedUnaryOps_.push_back(OpType::EXP);
+        else if (op == "log" || op == "ln") allowedUnaryOps_.push_back(OpType::LOG);
+        else if (op == "sin")               allowedUnaryOps_.push_back(OpType::SIN);
+        else if (op == "cos")               allowedUnaryOps_.push_back(OpType::COS);
+        else if (op == "tanh")              allowedUnaryOps_.push_back(OpType::TANH);
+    }
+    if (allowedBinaryOps_.empty() && allowedUnaryOps_.empty()) {
+        allowedBinaryOps_ = {OpType::ADD, OpType::SUB, OpType::MUL, OpType::DIV};
+    }
+}
+
+void SymbolicRegression::initPopulation() {
+    population.clear();
+    population.reserve(static_cast<std::size_t>(config.populationSize));
+
+    auto& rng = threadRng();
+    std::uniform_int_distribution<int> depthDist(config.minInitDepth, config.maxInitDepth);
+
+    for (int i = 0; i < config.populationSize; ++i) {
+        int maxD = depthDist(rng);
+        BaseNode* root = randomNode(config.minInitDepth, maxD, 0, rng);
+        population.emplace_back(root);
+    }
+}
+
+BaseNode* SymbolicRegression::makeBinaryNode(OpType op, BaseNode* a, BaseNode* b) {
+    switch (op) {
+        case OpType::ADD: return new AddNode(a, b);
+        case OpType::SUB: return new SubNode(a, b);
+        case OpType::MUL: return new MulNode(a, b);
+        case OpType::DIV: return new DivNode(a, b);
+        case OpType::POW: return new PowNode(a, b);
+        default: throw std::invalid_argument("Invalid binary operator");
+    }
+}
+
+BaseNode* SymbolicRegression::makeUnaryNode(OpType op, BaseNode* child) {
+    switch (op) {
+        case OpType::NEG:    return new NegNode(child);
+        case OpType::ABS:    return new AbsNode(child);
+        case OpType::SQUARE: return new SquareNode(child);
+        case OpType::CUBE:   return new CubeNode(child);
+        case OpType::SQRT:   return new SqrtNode(child);
+        case OpType::INV:    return new InvNode(child);
+        case OpType::RELU:   return new ReluNode(child);
+        case OpType::EXP:    return new ExpNode(child);
+        case OpType::LOG:    return new LogNode(child);
+        case OpType::SIN:    return new SinNode(child);
+        case OpType::COS:    return new CosNode(child);
+        case OpType::TANH:   return new TanhNode(child);
+        default: throw std::invalid_argument("Invalid unary operator");
+    }
+}
+
+BaseNode* SymbolicRegression::randomNode(int minDepth,
+                                         int maxDepth,
+                                         int currDepth,
+                                         std::mt19937& rng) const {
+    auto pickInternalOp = [&]() -> std::pair<bool, OpType> {
+        const bool hasBin = !allowedBinaryOps_.empty();
+        const bool hasUn  = !allowedUnaryOps_.empty();
+        bool chooseUnary = false;
+        if (hasBin && hasUn) {
+            // Mantem 70% binarios / 30% unarios para evitar cadeias unarias excessivas
+            chooseUnary = std::bernoulli_distribution(0.30)(rng);
+        } else {
+            chooseUnary = hasUn;
+        }
+        if (chooseUnary) {
+            std::uniform_int_distribution<std::size_t> d(0, allowedUnaryOps_.size() - 1);
+            return {true, allowedUnaryOps_[d(rng)]};
+        }
+        std::uniform_int_distribution<std::size_t> d(0, allowedBinaryOps_.size() - 1);
+        return {false, allowedBinaryOps_[d(rng)]};
+    };
+
+    if (currDepth >= maxDepth) {
+        if (std::bernoulli_distribution(0.5)(rng)) {
+            std::uniform_real_distribution<double> valDist(-5.0, 5.0);
+            return new ConstantNode(valDist(rng), -1);
+        }
+        std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
+        return new VariableNode(static_cast<int>(varDist(rng)));
+    }
+
+    if (currDepth >= minDepth && std::bernoulli_distribution(0.30)(rng)) {
+        if (std::bernoulli_distribution(0.5)(rng)) {
+            std::uniform_real_distribution<double> valDist(-5.0, 5.0);
+            return new ConstantNode(valDist(rng), -1);
+        }
+        std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
+        return new VariableNode(static_cast<int>(varDist(rng)));
+    }
+
+    const auto [isUnary, op] = pickInternalOp();
+    if (isUnary) {
+        BaseNode* child = randomNode(minDepth, maxDepth, currDepth + 1, rng);
+        return makeUnaryNode(op, child);
+    }
+    BaseNode* left = randomNode(minDepth, maxDepth, currDepth + 1, rng);
+    BaseNode* right = randomNode(minDepth, maxDepth, currDepth + 1, rng);
+    return makeBinaryNode(op, left, right);
+}
+
+double SymbolicRegression::calculateMSEExact(const Individual& ind,
+                                             const std::vector<double>& coeffs,
+                                             Precision prec) const {
+    const std::size_t n = X.size();
+    if (prec == Precision::F32) {
+        std::vector<float> coeffsF32;
+        toFloatCoeffs(coeffs, coeffsF32);
+        std::vector<float> rowF32(vars.size());
+        float sse = 0.0f;
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = 0; j < vars.size(); ++j) {
+                rowF32[j] = X_cols_f32_[j][i];
+            }
+            const float pred = ind.ast->avail(coeffsF32, rowF32);
+            const float diff = pred - Y_f32_[i];
+            sse += diff * diff;
+        }
+        return std::isfinite(sse)
+                   ? static_cast<double>(sse / static_cast<float>(n))
+                   : std::numeric_limits<double>::infinity();
+    }
+
+    double sse = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double pred = ind.ast->avail(coeffs, X[i]);
+        const double diff = pred - Y[i];
+        sse += diff * diff;
+    }
+    return std::isfinite(sse)
+               ? (sse / static_cast<double>(n))
+               : std::numeric_limits<double>::infinity();
+}
+
+void SymbolicRegression::simplifyPopulation() {
+    #pragma omp parallel for schedule(dynamic)
+    for (int i = 0; i < static_cast<int>(population.size()); ++i) {
+        if (population[i].dirty) {
+            population[i].simplify();
+            population[i].costValid = false;
+        }
+    }
+}
+
+void SymbolicRegression::optimizeCoefficients() {
+    if (config.lbfgsMaxIter <= 0) return;
+    using SteadyClock = std::chrono::steady_clock;
+
+    const std::size_t n = X.size();
+    const Precision sPrec = screenPrecision();
+    const Precision pPrec = polishPrecision();
+
+    double bestKnownCost = std::numeric_limits<double>::infinity();
+    for (const auto& ind : population) {
+        if (std::isfinite(ind.cost) && ind.cost < bestKnownCost) {
+            bestKnownCost = ind.cost;
+        }
+    }
+
+    struct CandRef {
+        int idx;
+        double estMse;
+    };
+    std::vector<CandRef> candidates;
+    candidates.reserve(population.size());
+
+    std::vector<double> initialMses(population.size(), std::numeric_limits<double>::infinity());
+    std::vector<std::vector<double>> initialCoeffsList(population.size());
+
+    double totalCompileSec = 0.0;
+    double totalEvalSec = 0.0;
+    std::uint64_t totalCompiles = 0;
+    std::uint64_t totalEvals = 0;
+    std::uint64_t totalLbfgs = 0;
+
+    // Fase 1: avalia initialMSE uma vez (em F32 quando F32/mixed estiver ativo)
+    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals)
+    {
+        std::vector<CandRef> localCands;
+        std::vector<float> localCoeffsF32;
+
+        #pragma omp for schedule(dynamic)
+        for (int i = 0; i < static_cast<int>(population.size()); ++i) {
+            Individual& ind = population[i];
+            if (!ind.dirty || ind.nconstants == 0) continue;
+
+            initialCoeffsList[i] = ind.getConstants();
+            double m0 = std::numeric_limits<double>::infinity();
+
+            if (config.useJIT) {
+                try {
+                    auto tC = SteadyClock::now();
+                    JIT jit = JIT::compileMSE(
+                        ind.ast, vars, config.simdMode, config.enableFMA, false, sPrec);
+                    totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                    ++totalCompiles;
+
+                    auto tE = SteadyClock::now();
+                    if (sPrec == Precision::F32) {
+                        toFloatCoeffs(initialCoeffsList[i], localCoeffsF32);
+                        m0 = static_cast<double>(
+                            jit.evalMSE(X_ptrs_f32_.data(), localCoeffsF32.data(), Y_f32_.data(), n));
+                    } else {
+                        m0 = jit.evalMSE(X_ptrs_f64_.data(), initialCoeffsList[i].data(), Y.data(), n);
+                    }
+                    totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                    ++totalEvals;
+                } catch (const std::runtime_error&) {
+                    auto tE = SteadyClock::now();
+                    m0 = calculateMSEExact(ind, initialCoeffsList[i], sPrec);
+                    totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                    ++totalEvals;
+                }
+            } else {
+                auto tE = SteadyClock::now();
+                m0 = calculateMSEExact(ind, initialCoeffsList[i], sPrec);
+                totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                ++totalEvals;
+            }
+
+            initialMses[i] = m0;
+
+            const bool wayTooBad =
+                std::isfinite(bestKnownCost) &&
+                config.lbfgsSkipFactor > 0.0 &&
+                (!std::isfinite(m0) || m0 > bestKnownCost * config.lbfgsSkipFactor);
+
+            if (wayTooBad || !std::isfinite(m0)) {
+                ind.cost = m0;
+                ind.costValid = !config.mixedPrecision;
+            } else {
+                localCands.push_back({i, m0});
+            }
+        }
+
+        #pragma omp critical
+        {
+            candidates.insert(candidates.end(), localCands.begin(), localCands.end());
+        }
+    }
+
+    if (candidates.empty()) {
+        stats_.jitCompileThreadSec += totalCompileSec;
+        stats_.kernelEvalThreadSec += totalEvalSec;
+        stats_.jitCompilations += totalCompiles;
+        stats_.kernelEvaluations += totalEvals;
+        return;
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const CandRef& a, const CandRef& b) { return a.estMse < b.estMse; });
+
+    std::vector<bool> isTopK(population.size(), false);
+    const int kLimit = std::min<int>(config.lbfgsTopK, static_cast<int>(candidates.size()));
+    for (int k = 0; k < kLimit; ++k) {
+        isTopK[candidates[static_cast<std::size_t>(k)].idx] = true;
+    }
+
+    const int probeIter = std::clamp(config.lbfgsProbeIter, 1, config.lbfgsMaxIter);
+
+    // Fase 2: L-BFGS com sonda curta e promocao para candidatos bons/promissores
+    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, totalLbfgs)
+    {
+        std::vector<float> coeffsF32Buf;
+
+        #pragma omp for schedule(dynamic)
+        for (std::size_t cIdx = 0; cIdx < candidates.size(); ++cIdx) {
+            const int i = candidates[cIdx].idx;
+            Individual& ind = population[i];
+            const double initialMSE = initialMses[i];
+            const auto& initialCoeffs = initialCoeffsList[i];
+
+            auto runLbfgsStage = [&](const std::vector<double>& startCoeffs,
+                                     int maxIter,
+                                     Precision stagePrec,
+                                     std::vector<double>& outCoeffs,
+                                     double& outMSE) {
+                auto checkFinite = [](const std::vector<double>& v, std::size_t expected) {
+                    if (v.size() != expected) return false;
+                    for (double x : v) {
+                        if (!std::isfinite(x)) return false;
+                    }
+                    return true;
+                };
+
+                bool usedJIT = false;
+                if (config.useJIT) {
+                    try {
+                        auto tC = SteadyClock::now();
+                        JIT jit = JIT::compileMSE(
+                            ind.ast, vars, config.simdMode, config.enableFMA, false, stagePrec);
+                        totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                        ++totalCompiles;
+                        usedJIT = true;
+
+                        auto exactEval = [&](const std::vector<double>& c) -> double {
+                            auto tE = SteadyClock::now();
+                            double mse;
+                            if (stagePrec == Precision::F32) {
+                                toFloatCoeffs(c, coeffsF32Buf);
+                                mse = static_cast<double>(
+                                    jit.evalMSE(X_ptrs_f32_.data(), coeffsF32Buf.data(), Y_f32_.data(), n));
+                            } else {
+                                mse = jit.evalMSE(X_ptrs_f64_.data(), c.data(), Y.data(), n);
+                            }
+                            totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                            ++totalEvals;
+                            return mse;
+                        };
+
+                        auto lbfgsFunc = [&](const std::vector<double>& c) -> double {
+                            const double m = exactEval(c);
+                            return std::isfinite(m) ? m : 1e30;
+                        };
+
+                        ++totalLbfgs;
+                        const lbfgs::Options lbfgsOpts = (stagePrec == Precision::F32)
+                            ? lbfgs::Options::forF32(maxIter, config.lbfgsHistory)
+                            : lbfgs::Options::forF64(maxIter, config.lbfgsHistory);
+
+                        outCoeffs = lbfgs::L_bfgs(lbfgsFunc, startCoeffs, lbfgsOpts).first;
+                        outMSE = checkFinite(outCoeffs, startCoeffs.size())
+                                     ? exactEval(outCoeffs)
+                                     : std::numeric_limits<double>::infinity();
+                    } catch (const std::runtime_error&) {
+                        usedJIT = false;
+                    }
+                }
+
+                if (!usedJIT) {
+                    auto exactEval = [&](const std::vector<double>& c) -> double {
+                        auto tE = SteadyClock::now();
+                        const double mse = calculateMSEExact(ind, c, stagePrec);
+                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        ++totalEvals;
+                        return mse;
+                    };
+
+                    auto lbfgsFunc = [&](const std::vector<double>& c) -> double {
+                        const double m = exactEval(c);
+                        return std::isfinite(m) ? m : 1e30;
+                    };
+
+                    ++totalLbfgs;
+                    const lbfgs::Options lbfgsOpts = (stagePrec == Precision::F32)
+                        ? lbfgs::Options::forF32(maxIter, config.lbfgsHistory)
+                        : lbfgs::Options::forF64(maxIter, config.lbfgsHistory);
+
+                    outCoeffs = lbfgs::L_bfgs(lbfgsFunc, startCoeffs, lbfgsOpts).first;
+                    outMSE = checkFinite(outCoeffs, startCoeffs.size())
+                                 ? exactEval(outCoeffs)
+                                 : std::numeric_limits<double>::infinity();
+                }
+            };
+
+            double optimizedMSE = std::numeric_limits<double>::infinity();
+            std::vector<double> optimizedCoeffs;
+            Precision finalStagePrec = pPrec;
+
+            if (isTopK[i] || probeIter >= config.lbfgsMaxIter) {
+                runLbfgsStage(initialCoeffs, config.lbfgsMaxIter, pPrec, optimizedCoeffs, optimizedMSE);
+                finalStagePrec = pPrec;
+            } else {
+                std::vector<double> probeCoeffs;
+                double probeMSE = std::numeric_limits<double>::infinity();
+                runLbfgsStage(initialCoeffs, probeIter, sPrec, probeCoeffs, probeMSE);
+
+                const bool improvedEnough =
+                    std::isfinite(probeMSE) &&
+                    probeMSE <= initialMSE * (1.0 - config.lbfgsImproveRatio);
+
+                if (improvedEnough && probeIter < config.lbfgsMaxIter) {
+                    runLbfgsStage(probeCoeffs, config.lbfgsMaxIter, pPrec, optimizedCoeffs, optimizedMSE);
+                    finalStagePrec = pPrec;
+                } else {
+                    optimizedCoeffs = std::move(probeCoeffs);
+                    optimizedMSE = probeMSE;
+                    finalStagePrec = sPrec;
+                }
+            }
+
+            if (std::isfinite(optimizedMSE) && optimizedMSE < initialMSE) {
+                ind.setConstants(optimizedCoeffs);
+                const bool changed = ind.simplify();
+                ind.cost = optimizedMSE;
+                ind.costValid = !changed && (finalStagePrec == pPrec);
+            } else {
+                ind.cost = initialMSE;
+                ind.costValid = (sPrec == pPrec);
+            }
+        }
+    }
+
+    stats_.jitCompileThreadSec += totalCompileSec;
+    stats_.kernelEvalThreadSec += totalEvalSec;
+    stats_.jitCompilations += totalCompiles;
+    stats_.kernelEvaluations += totalEvals;
+    stats_.lbfgsCalls += totalLbfgs;
+}
+
+void SymbolicRegression::updateFitness() {
+    using SteadyClock = std::chrono::steady_clock;
+    const double n = static_cast<double>(X.size());
+    const double logN = std::log(std::max(n, 2.0));
+    const Precision evalPrec = polishPrecision();
+
+    double totalCompileSec = 0.0;
+    double totalEvalSec = 0.0;
+    std::uint64_t totalCompiles = 0;
+    std::uint64_t totalEvals = 0;
+
+    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals)
+    {
+        #pragma omp for schedule(dynamic)
+        for (int i = 0; i < static_cast<int>(population.size()); ++i) {
+            Individual& ind = population[i];
+            if (!ind.dirty) continue;
+
+            if (!ind.costValid) {
+                if (config.useJIT) {
+                    try {
+                        auto tC = SteadyClock::now();
+                        JIT jit = JIT::compileMSE(
+                            ind.ast, vars, config.simdMode, config.enableFMA, false, evalPrec);
+                        totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                        ++totalCompiles;
+
+                        auto tE = SteadyClock::now();
+                        if (evalPrec == Precision::F32) {
+                            ind.cost = static_cast<double>(
+                                jit.evalMSE(X_ptrs_f32_.data(), Y_f32_.data(), Y_f32_.size()));
+                        } else {
+                            ind.cost = jit.evalMSE(X_ptrs_f64_.data(), Y.data(), Y.size());
+                        }
+                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        ++totalEvals;
+                        ind.costValid = true;
+                    } catch (const std::runtime_error&) {
+                        auto tE = SteadyClock::now();
+                        ind.cost = calculateMSEExact(ind, ind.getConstants(), evalPrec);
+                        ind.costValid = true;
+                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        ++totalEvals;
+                    }
+                } else {
+                    auto tE = SteadyClock::now();
+                    ind.cost = calculateMSEExact(ind, ind.getConstants(), evalPrec);
+                    ind.costValid = true;
+                    totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                    ++totalEvals;
+                }
+            }
+
+            if (!std::isfinite(ind.cost)) {
+                ind.fitness = -std::numeric_limits<double>::infinity();
+            } else {
+                const double mseSafe = std::max(ind.cost, 1e-16);
+                const double bic = n * std::log(mseSafe)
+                                 + config.parsimonyWeight * static_cast<double>(ind.nleafs) * logN;
+                ind.fitness = -bic;
+            }
+            ind.dirty = false;
+        }
+    }
+
+    stats_.jitCompileThreadSec += totalCompileSec;
+    stats_.kernelEvalThreadSec += totalEvalSec;
+    stats_.jitCompilations += totalCompiles;
+    stats_.kernelEvaluations += totalEvals;
+}
+
+void SymbolicRegression::sortIndividuals() {
+    std::sort(population.begin(), population.end(),
+              [](const Individual& lhs, const Individual& rhs) {
+                  return lhs.getFitness() > rhs.getFitness();
+              });
+}
+
+std::size_t SymbolicRegression::tournamentSelection(std::mt19937& rng) const {
+    std::uniform_int_distribution<std::size_t> dist(0, population.size() - 1);
+    std::size_t bestIdx = dist(rng);
+    double bestFit = population[bestIdx].fitness;
+
+    for (int i = 1; i < config.tournamentSize; ++i) {
+        std::size_t candidate = dist(rng);
+        if (population[candidate].fitness > bestFit) {
+            bestFit = population[candidate].fitness;
+            bestIdx = candidate;
+        }
+    }
+    return bestIdx;
+}
+
+std::pair<Individual, Individual> SymbolicRegression::crossover(const Individual& p1,
+                                                                const Individual& p2,
+                                                                std::mt19937& rng) const {
+    Individual c1(p1);
+    Individual c2(p2);
+
+    auto slots1 = c1.collectSlots();
+    auto slots2 = c2.collectSlots();
+    if (slots1.empty() || slots2.empty()) {
+        return {std::move(c1), std::move(c2)};
+    }
+
+    std::uniform_int_distribution<std::size_t> d1(0, slots1.size() - 1);
+    std::uniform_int_distribution<std::size_t> d2(0, slots2.size() - 1);
+
+    constexpr int maxAttempts = 8;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        const NodeSlot& s1 = slots1[d1(rng)];
+        const NodeSlot& s2 = slots2[d2(rng)];
+
+        if (s1.depth + s2.subtreeHeight <= config.maxTreeDepth &&
+            s2.depth + s1.subtreeHeight <= config.maxTreeDepth) {
+            std::swap(*s1.ptr, *s2.ptr);
+            c1.updateTreeStats();
+            c2.updateTreeStats();
+            c1.dirty = true;
+            c2.dirty = true;
+            c1.costValid = false;
+            c2.costValid = false;
+            break;
+        }
+    }
+
+    return {std::move(c1), std::move(c2)};
+}
+
+void SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
+    auto slots = ind.collectSlots();
+    if (slots.empty()) return;
+
+    std::uniform_real_distribution<double> actionDist(0.0, 1.0);
+    const double roll = actionDist(rng);
+
+    bool applied = false;
+
+    if (roll < config.hoistMutationProb) {
+        std::vector<std::size_t> internalIdx;
+        internalIdx.reserve(slots.size());
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].subtreeHeight > 0) {
+                internalIdx.push_back(i);
+            }
+        }
+
+        if (!internalIdx.empty()) {
+            std::uniform_int_distribution<std::size_t> pickDist(0, internalIdx.size() - 1);
+            const NodeSlot& target = slots[internalIdx[pickDist(rng)]];
+            BaseNode* current = *target.ptr;
+
+            if (auto* bin = dynamic_cast<BinaryNode*>(current)) {
+                bool keepLeft = std::bernoulli_distribution(0.5)(rng);
+                BaseNode* kept = keepLeft ? bin->left : bin->right;
+                BaseNode* discarded = keepLeft ? bin->right : bin->left;
+                bin->left = nullptr;
+                bin->right = nullptr;
+                delete bin;
+                Individual::destroyAST(discarded);
+                *target.ptr = kept;
+                applied = true;
+            } else if (auto* un = dynamic_cast<UnaryNode*>(current)) {
+                BaseNode* kept = un->child;
+                un->child = nullptr;
+                delete un;
+                *target.ptr = kept;
+                applied = true;
+            }
+        }
+    }
+
+    if (!applied && roll < config.hoistMutationProb + config.subtreeMutationProb) {
+        std::uniform_int_distribution<std::size_t> slotDist(0, slots.size() - 1);
+        const NodeSlot& target = slots[slotDist(rng)];
+        int remainingDepth = std::max(0, config.maxTreeDepth - target.depth);
+        int maxSubtreeDepth = std::min(3, remainingDepth);
+        Individual::destroyAST(*target.ptr);
+        *target.ptr = randomNode(0, maxSubtreeDepth, 0, rng);
+        applied = true;
+    }
+
+    if (!applied) {
+        std::uniform_int_distribution<std::size_t> slotDist(0, slots.size() - 1);
+        const NodeSlot& target = slots[slotDist(rng)];
+        BaseNode* current = *target.ptr;
+
+        if (auto* bin = dynamic_cast<BinaryNode*>(current)) {
+            if (allowedBinaryOps_.size() > 1) {
+                std::uniform_int_distribution<std::size_t> opDist(
+                    0, allowedBinaryOps_.size() - 1);
+                OpType newOp = allowedBinaryOps_[opDist(rng)];
+                BaseNode* replacement = makeBinaryNode(newOp, bin->left, bin->right);
+                bin->left = nullptr;
+                bin->right = nullptr;
+                delete bin;
+                *target.ptr = replacement;
+            }
+        } else if (auto* un = dynamic_cast<UnaryNode*>(current)) {
+            if (allowedUnaryOps_.size() > 1) {
+                std::uniform_int_distribution<std::size_t> opDist(
+                    0, allowedUnaryOps_.size() - 1);
+                OpType newOp = allowedUnaryOps_[opDist(rng)];
+                BaseNode* replacement = makeUnaryNode(newOp, un->child);
+                un->child = nullptr;
+                delete un;
+                *target.ptr = replacement;
+            }
+        } else if (auto* c = dynamic_cast<ConstantNode*>(current)) {
+            if (std::bernoulli_distribution(0.8)(rng)) {
+                std::normal_distribution<double> noise(0.0, 1.0);
+                c->value += noise(rng);
+            } else {
+                std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
+                delete c;
+                *target.ptr = new VariableNode(static_cast<int>(varDist(rng)));
+            }
+        } else if (auto* v = dynamic_cast<VariableNode*>(current)) {
+            if (vars.size() > 1 && std::bernoulli_distribution(0.5)(rng)) {
+                std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
+                v->id = static_cast<int>(varDist(rng));
+            } else {
+                std::uniform_real_distribution<double> valDist(-5.0, 5.0);
+                delete v;
+                *target.ptr = new ConstantNode(valDist(rng), -1);
+            }
+        }
+    }
+
+    ind.updateTreeStats();
+    ind.dirty = true;
+    ind.costValid = false;
+}
+
+void SymbolicRegression::crossPopulation() {
+    const std::size_t popSize = static_cast<std::size_t>(config.populationSize);
+    const std::size_t maxElites = static_cast<std::size_t>(config.elitismCount);
+    const std::size_t nImmigrants = std::min(
+        popSize - maxElites,
+        static_cast<std::size_t>(std::round(popSize * config.immigrantRate)));
+
+    std::vector<Individual> nextPop;
+    nextPop.reserve(popSize);
+
+    std::unordered_set<std::string> seenElites;
+    for (const auto& ind : population) {
+        if (nextPop.size() >= maxElites) break;
+        std::string repr = ind.ast->getString();
+        if (seenElites.insert(repr).second) {
+            nextPop.push_back(ind);
+        }
+    }
+
+    auto& rng = threadRng();
+
+    const int immMin = std::min(config.minInitDepth, 1);
+    const int immMax = std::max(immMin, std::min(3, config.maxInitDepth));
+    std::uniform_int_distribution<int> immDepthDist(immMin, immMax);
+    for (std::size_t i = 0; i < nImmigrants && nextPop.size() < popSize; ++i) {
+        nextPop.emplace_back(randomNode(immMin, immDepthDist(rng), 0, rng));
+    }
+
+    std::bernoulli_distribution mutDist(config.mutationRate);
+    while (nextPop.size() < popSize) {
+        std::size_t p1 = tournamentSelection(rng);
+        std::size_t p2 = tournamentSelection(rng);
+        if (p1 == p2) {
+            p2 = (p1 + 1) % popSize;
+        }
+
+        auto [child1, child2] = crossover(population[p1], population[p2], rng);
+
+        if (mutDist(rng)) mutate(child1, rng);
+        nextPop.push_back(std::move(child1));
+
+        if (nextPop.size() < popSize) {
+            if (mutDist(rng)) mutate(child2, rng);
+            nextPop.push_back(std::move(child2));
+        }
+    }
+
+    population = std::move(nextPop);
+}
+
+Individual SymbolicRegression::run() {
+    using SteadyClock = std::chrono::steady_clock;
+    auto elapsedSec = [](SteadyClock::time_point t0) {
+        return std::chrono::duration<double>(SteadyClock::now() - t0).count();
+    };
+
+    stats_ = SRStats{};
+    const auto tRunStart = SteadyClock::now();
+
+    if (config.verbose && config.useJIT) {
+        SIMDMode resolved = config.simdMode;
+        if (resolved == SIMDMode::AUTO) {
+            resolved = JIT::cpuSupportsAVX512F() ? SIMDMode::AVX512_FMA
+                     : JIT::cpuSupportsAVX2FMA() ? SIMDMode::AVX2_FMA
+                                                 : SIMDMode::SCALAR_SSE2;
+        }
+        const bool arenaOk = JIT::threadArena()->isValid();
+        const std::string precLabel = config.mixedPrecision
+                                          ? "MIXED(F32->F64)"
+                                          : JIT::precisionName(config.precision);
+        std::cout << "[SR] JIT FUSED_SSE ativo: mode=" << JIT::modeName(resolved)
+                  << " | prec=" << precLabel
+                  << " | fma=" << (config.enableFMA ? "ON" : "OFF")
+                  << " | arena=" << (arenaOk ? "ON" : "FALLBACK") << '\n';
+    }
+
+    double bestFitnessEver = -std::numeric_limits<double>::infinity();
+    int stagnantGens = 0;
+
+    for (int gen = 0; gen < config.maxGenerations; ++gen) {
+        ++stats_.generationsRun;
+
+        auto tSimp = SteadyClock::now();
+        simplifyPopulation();
+        double simpTime = elapsedSec(tSimp);
+        stats_.simpSec += simpTime;
+
+        auto tOpt = SteadyClock::now();
+        optimizeCoefficients();
+        double optTime = elapsedSec(tOpt);
+        stats_.optSec += optTime;
+
+        auto tFit = SteadyClock::now();
+        updateFitness();
+        double fitTime = elapsedSec(tFit);
+        stats_.fitSec += fitTime;
+
+        auto tSort = SteadyClock::now();
+        sortIndividuals();
+        double sortTime = elapsedSec(tSort);
+        stats_.sortSec += sortTime;
+
+        if (config.verbose) {
+            std::cout << "===================================================================\n"
+                      << "Generation " << gen << '\n'
+                      << "Best           : " << population[0].ast->getString() << '\n'
+                      << "Cost (MSE)     : " << population[0].cost << '\n'
+                      << "Fitness (-BIC) : " << population[0].fitness
+                      << " (leafs=" << population[0].nleafs
+                      << ", consts=" << population[0].nconstants << ")\n"
+                      << "Timings (s)    : simp=" << simpTime
+                      << " | opt=" << optTime
+                      << " | fit=" << fitTime
+                      << " | sort=" << sortTime << '\n';
+        }
+
+        if (population[0].cost <= config.targetCost) {
+            if (config.verbose) {
+                std::cout << "Converged at generation " << gen << ".\n";
+            }
+            break;
+        }
+
+        if (config.earlyStopPatience > 0) {
+            if (population[0].fitness > bestFitnessEver + 1e-4) {
+                bestFitnessEver = population[0].fitness;
+                stagnantGens = 0;
+            } else if (++stagnantGens >= config.earlyStopPatience) {
+                if (config.verbose) {
+                    std::cout << "Early stopping at generation " << gen
+                              << " (" << stagnantGens << " gens without improvement).\n";
+                }
+                break;
+            }
+        }
+
+        if (gen + 1 < config.maxGenerations) {
+            auto tCross = SteadyClock::now();
+            crossPopulation();
+            stats_.crossSec += elapsedSec(tCross);
+        }
+    }
+
+    stats_.totalSec = elapsedSec(tRunStart);
+    return population[0];
+}
