@@ -4,6 +4,19 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <iomanip>
+
+namespace {
+
+std::string formatConstant(double v) {
+    if (std::abs(v) == 0.0) return "0";
+    std::ostringstream oss;
+    oss << std::setprecision(6) << v;
+    return oss.str();
+}
+
+} // namespace
+
 
 // =============================================================================
 // BinaryNode / UnaryNode / LeafNode
@@ -45,7 +58,50 @@ int BinaryNode::height(int currentHeight, int* leafNodes) {
 }
 
 std::string BinaryNode::getString() const {
-    return "(" + left->getString() + ") " + getIdentifier() + " (" + right->getString() + ")";
+    const std::string op = getIdentifier();
+    const int myPrec = precedence();
+    const int lp = left->precedence();
+    const int rp = right->precedence();
+
+    const bool isSub = (op == "-");
+    const bool isAdd = (op == "+");
+    const bool isDiv = (op == "/");
+    const bool isPow = (op == "^");
+
+    // Trata "a + (-c)" -> "a - c" e "a - (-c)" -> "a + c"
+    if (isAdd || isSub) {
+        if (auto* rc = dynamic_cast<const ConstantNode*>(right)) {
+            if (rc->value < 0.0) {
+                std::string lStr = left->getString();
+                if (lp < myPrec) lStr = "(" + lStr + ")";
+                const std::string flippedOp = isAdd ? " - " : " + ";
+                return lStr + flippedOp + formatConstant(-rc->value);
+            }
+        }
+    }
+
+    // Filho esquerdo
+    bool wrapLeft = (lp < myPrec) || (isPow && lp == myPrec);
+    if (isPow) {
+        if (auto* lc = dynamic_cast<const ConstantNode*>(left); lc && lc->value < 0.0) {
+            wrapLeft = true; // (-2.5) ^ x
+        }
+    }
+
+    // Filho direito
+    bool wrapRight = (rp < myPrec) || ((isSub || isDiv) && rp == myPrec);
+    if (!isAdd && !isSub) {
+        if (auto* rc = dynamic_cast<const ConstantNode*>(right); rc && rc->value < 0.0) {
+            wrapRight = true; // x * (-1.4) em vez de x * -1.4
+        }
+    }
+
+    std::string lStr = left->getString();
+    std::string rStr = right->getString();
+    if (wrapLeft)  lStr = "(" + lStr + ")";
+    if (wrapRight) rStr = "(" + rStr + ")";
+
+    return lStr + " " + op + " " + rStr;
 }
 
 UnaryNode::UnaryNode(BaseNode* child) : child(child) {
@@ -246,6 +302,7 @@ float ConstantNode::avail(const std::vector<float>& constants,
 float ConstantNode::avail(const std::vector<float>&) const {
     return static_cast<float>(value);
 }
-
-std::string ConstantNode::getString() const { return std::to_string(value); }
+std::string ConstantNode::getString() const {
+    return formatConstant(value);
+}
 std::string ConstantNode::getIdentifier() const { return "CONST_NODE"; }

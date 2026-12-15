@@ -19,6 +19,7 @@ public:
 
     virtual int height(int currentHeight, int* leafNodes) = 0;
 
+    virtual int precedence() const { return 5; }
     virtual std::string getString() const = 0;
     virtual std::string getIdentifier() const = 0;
 
@@ -79,6 +80,7 @@ public:
     }
 
     int height(int currentHeight, int* leafNodes) override;
+    int precedence() const override { return 4; }
     std::string getString() const override;
 };
 
@@ -87,6 +89,7 @@ public:
     LeafNode();
 
     int height(int currentHeight, int* leafNodes) override;
+    int precedence() const override { return 5; }
 };
 
 // --- Operadores Binarios ---
@@ -95,6 +98,7 @@ public:
     AddNode(BaseNode* left, BaseNode* right);
     double operate(double l, double r) const override;
     float operate(float l, float r) const override;
+    int precedence() const override { return 1; }
     std::string getIdentifier() const override;
 };
 
@@ -103,6 +107,7 @@ public:
     SubNode(BaseNode* left, BaseNode* right);
     double operate(double l, double r) const override;
     float operate(float l, float r) const override;
+    int precedence() const override { return 1; }
     std::string getIdentifier() const override;
 };
 
@@ -111,6 +116,7 @@ public:
     MulNode(BaseNode* left, BaseNode* right);
     double operate(double l, double r) const override;
     float operate(float l, float r) const override;
+    int precedence() const override { return 2; }
     std::string getIdentifier() const override;
 };
 
@@ -119,6 +125,7 @@ public:
     DivNode(BaseNode* left, BaseNode* right);
     double operate(double l, double r) const override;
     float operate(float l, float r) const override;
+    int precedence() const override { return 2; }
     std::string getIdentifier() const override;
 };
 
@@ -127,6 +134,7 @@ public:
     PowNode(BaseNode* left, BaseNode* right);
     double operate(double l, double r) const override;
     float operate(float l, float r) const override;
+    int precedence() const override { return 3; }
     std::string getIdentifier() const override;
 };
 

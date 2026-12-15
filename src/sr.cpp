@@ -1,8 +1,10 @@
 #include "sr.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <unordered_map>
@@ -14,6 +16,30 @@
 #include "utils.h"
 
 namespace {
+
+struct LbfgsDetailedBreakdown {
+    double initScreenSec = 0.0;
+    double sortPrepSec   = 0.0;
+    double probeSec      = 0.0;
+    double fullSec       = 0.0;
+    double postApplySec  = 0.0;
+    double jitCompileSec = 0.0;
+    double kernelEvalSec = 0.0;
+
+    std::uint64_t skippedNoConst    = 0;
+    std::uint64_t skippedBadFactor  = 0;
+    std::uint64_t enteredCandidates = 0;
+    std::uint64_t topKDirectFull    = 0;
+    std::uint64_t probeRuns         = 0;
+    std::uint64_t probePromoted     = 0;
+    std::uint64_t probeRejected     = 0;
+    std::uint64_t fullRuns          = 0;
+    std::uint64_t jitCompiles       = 0;
+    std::uint64_t kernelEvals       = 0;
+    std::uint64_t lbfgsCalls        = 0;
+};
+
+LbfgsDetailedBreakdown g_lastLbfgsBreakdown;
 
 inline void toFloatCoeffs(const std::vector<double>& src, std::vector<float>& dst) {
     dst.resize(src.size());
@@ -265,7 +291,6 @@ bool Individual::simplifyUnary(BaseNode*& node) {
     auto* un = dynamic_cast<UnaryNode*>(node);
     if (!un || !un->child) return false;
 
-    // 1) Constant folding generico para qualquer unario
     if (auto* c = dynamic_cast<ConstantNode*>(un->child)) {
         const double val = un->operate(c->value);
         if (std::isfinite(val)) {
@@ -292,15 +317,14 @@ bool Individual::simplifyUnary(BaseNode*& node) {
         outer->child = innerChild;
     };
 
-    // 2) Identidades seguras em todo o dominio real
     if (dynamic_cast<NegNode*>(un)) {
         if (auto* inner = dynamic_cast<NegNode*>(un->child)) {
-            replaceWithGrandchild(un, inner); // neg(neg(x)) -> x
+            replaceWithGrandchild(un, inner);
             return true;
         }
     } else if (dynamic_cast<InvNode*>(un)) {
         if (auto* inner = dynamic_cast<InvNode*>(un->child)) {
-            replaceWithGrandchild(un, inner); // inv(inv(x)) -> x
+            replaceWithGrandchild(un, inner);
             return true;
         }
     } else if (dynamic_cast<AbsNode*>(un)) {
@@ -314,16 +338,16 @@ bool Individual::simplifyUnary(BaseNode*& node) {
             return true;
         }
         if (auto* inner = dynamic_cast<NegNode*>(un->child)) {
-            unwrapInner(un, inner); // abs(neg(x)) -> abs(x)
+            unwrapInner(un, inner);
             return true;
         }
     } else if (dynamic_cast<SquareNode*>(un)) {
         if (auto* inner = dynamic_cast<NegNode*>(un->child)) {
-            unwrapInner(un, inner); // square(neg(x)) -> square(x)
+            unwrapInner(un, inner);
             return true;
         }
         if (auto* inner = dynamic_cast<AbsNode*>(un->child)) {
-            unwrapInner(un, inner); // square(abs(x)) -> square(x)
+            unwrapInner(un, inner);
             return true;
         }
     } else if (dynamic_cast<ReluNode*>(un)) {
@@ -336,7 +360,7 @@ bool Individual::simplifyUnary(BaseNode*& node) {
         }
     } else if (dynamic_cast<LogNode*>(un)) {
         if (auto* inner = dynamic_cast<ExpNode*>(un->child)) {
-            replaceWithGrandchild(un, inner); // log(exp(x)) -> x
+            replaceWithGrandchild(un, inner);
             return true;
         }
     }
@@ -374,7 +398,6 @@ bool Individual::simplifyPow(BaseNode*& node) {
             node = kept;
             return true;
         }
-        // Rebaixa potencias inteiras pequenas para operadores de hardware
         if (std::abs(e - 2.0) <= kZeroEps) {
             BaseNode* base = p->left;
             p->left = nullptr;
@@ -509,7 +532,6 @@ void Individual::simplifyMul(BaseNode*& node, int divLiftDepth) {
         return;
     }
 
-    // Se houver exatamente um (1.0 / den) e constProd != 1, dobra constProd direto no numerador
     if (std::abs(constProd - 1.0) > kZeroEps && factors.size() == 1) {
         if (auto* d = dynamic_cast<DivNode*>(factors[0])) {
             if (auto* oneC = dynamic_cast<ConstantNode*>(d->left)) {
@@ -574,7 +596,6 @@ bool Individual::tryFactorCommonInAdd(std::vector<LinearTerm>& terms, BaseNode*&
     thread_local int factorDepth = 0;
     if (factorDepth >= 2 || terms.size() < 2) return false;
 
-    // Passo 1 (somente leitura): verifica se ha fator comum sem destruir os nos de `terms`
     std::unordered_map<std::string, int> freq;
     for (const auto& t : terms) {
         if (!t.expr) return false;
@@ -599,7 +620,6 @@ bool Individual::tryFactorCommonInAdd(std::vector<LinearTerm>& terms, BaseNode*&
         return false;
     }
 
-    // Passo 2: consome ownership dos termos apenas quando a fatoracao sera aplicada
     struct TermDecomp {
         double coeff;
         std::vector<std::pair<std::string, BaseNode*>> factors;
@@ -1023,6 +1043,9 @@ void SymbolicRegression::initCommon(const std::vector<std::string>& allowedOpStr
         throw std::invalid_argument("Population size must be at least 2.");
     }
 
+    config.numIslands = std::max(1, config.numIslands);
+    config.migrationInterval = std::max(0, config.migrationInterval);
+    config.migrationCount = std::clamp(config.migrationCount, 0, config.populationSize);
     config.elitismCount = std::clamp(config.elitismCount, 0, config.populationSize);
     config.tournamentSize = std::clamp(config.tournamentSize, 1, config.populationSize);
     config.minInitDepth = std::max(0, config.minInitDepth);
@@ -1154,16 +1177,20 @@ void SymbolicRegression::parseOperators(const std::vector<std::string>& opString
 }
 
 void SymbolicRegression::initPopulation() {
-    population.clear();
-    population.reserve(static_cast<std::size_t>(config.populationSize));
+    islands.clear();
+    islands.resize(static_cast<std::size_t>(config.numIslands));
 
     auto& rng = threadRng();
     std::uniform_int_distribution<int> depthDist(config.minInitDepth, config.maxInitDepth);
 
-    for (int i = 0; i < config.populationSize; ++i) {
-        int maxD = depthDist(rng);
-        BaseNode* root = randomNode(config.minInitDepth, maxD, 0, rng);
-        population.emplace_back(root);
+    for (int isl = 0; isl < config.numIslands; ++isl) {
+        auto& pop = islands[static_cast<std::size_t>(isl)];
+        pop.reserve(static_cast<std::size_t>(config.populationSize));
+        for (int i = 0; i < config.populationSize; ++i) {
+            int maxD = depthDist(rng);
+            BaseNode* root = randomNode(config.minInitDepth, maxD, 0, rng);
+            pop.emplace_back(root);
+        }
     }
 }
 
@@ -1205,7 +1232,6 @@ BaseNode* SymbolicRegression::randomNode(int minDepth,
         const bool hasUn  = !allowedUnaryOps_.empty();
         bool chooseUnary = false;
         if (hasBin && hasUn) {
-            // Mantem 70% binarios / 30% unarios para evitar cadeias unarias excessivas
             chooseUnary = std::bernoulli_distribution(0.30)(rng);
         } else {
             chooseUnary = hasUn;
@@ -1280,11 +1306,18 @@ double SymbolicRegression::calculateMSEExact(const Individual& ind,
 }
 
 void SymbolicRegression::simplifyPopulation() {
+    std::vector<Individual*> allInds;
+    allInds.reserve(islands.size() * static_cast<std::size_t>(config.populationSize));
+    for (auto& isl : islands) {
+        for (auto& ind : isl) allInds.push_back(&ind);
+    }
+
     #pragma omp parallel for schedule(dynamic)
-    for (int i = 0; i < static_cast<int>(population.size()); ++i) {
-        if (population[i].dirty) {
-            population[i].simplify();
-            population[i].costValid = false;
+    for (int i = 0; i < static_cast<int>(allInds.size()); ++i) {
+        Individual& ind = *allInds[static_cast<std::size_t>(i)];
+        if (ind.dirty) {
+            ind.simplify();
+            ind.costValid = false;
         }
     }
 }
@@ -1292,46 +1325,66 @@ void SymbolicRegression::simplifyPopulation() {
 void SymbolicRegression::optimizeCoefficients() {
     if (config.lbfgsMaxIter <= 0) return;
     using SteadyClock = std::chrono::steady_clock;
+    auto secSince = [](SteadyClock::time_point t0) {
+        return std::chrono::duration<double>(SteadyClock::now() - t0).count();
+    };
 
     const std::size_t n = X.size();
     const Precision sPrec = screenPrecision();
     const Precision pPrec = polishPrecision();
 
-    double bestKnownCost = std::numeric_limits<double>::infinity();
-    for (const auto& ind : population) {
-        if (std::isfinite(ind.cost) && ind.cost < bestKnownCost) {
-            bestKnownCost = ind.cost;
+    std::vector<Individual*> allInds;
+    std::vector<int> islandOf;
+    allInds.reserve(islands.size() * static_cast<std::size_t>(config.populationSize));
+    islandOf.reserve(islands.size() * static_cast<std::size_t>(config.populationSize));
+
+    std::vector<double> bestKnownCostPerIsland(islands.size(), std::numeric_limits<double>::infinity());
+    for (std::size_t isl = 0; isl < islands.size(); ++isl) {
+        for (auto& ind : islands[isl]) {
+            if (std::isfinite(ind.cost) && ind.cost < bestKnownCostPerIsland[isl]) {
+                bestKnownCostPerIsland[isl] = ind.cost;
+            }
+            allInds.push_back(&ind);
+            islandOf.push_back(static_cast<int>(isl));
         }
     }
 
+    const std::size_t totalPop = allInds.size();
     struct CandRef {
-        int idx;
+        int flatIdx;
         double estMse;
     };
     std::vector<CandRef> candidates;
-    candidates.reserve(population.size());
+    candidates.reserve(totalPop);
 
-    std::vector<double> initialMses(population.size(), std::numeric_limits<double>::infinity());
-    std::vector<std::vector<double>> initialCoeffsList(population.size());
+    std::vector<double> initialMses(totalPop, std::numeric_limits<double>::infinity());
+    std::vector<std::vector<double>> initialCoeffsList(totalPop);
 
     double totalCompileSec = 0.0;
     double totalEvalSec = 0.0;
     std::uint64_t totalCompiles = 0;
     std::uint64_t totalEvals = 0;
     std::uint64_t totalLbfgs = 0;
+    std::uint64_t skippedNoConst = 0;
+    std::uint64_t skippedBadFactor = 0;
 
     // Fase 1: avalia initialMSE uma vez (em F32 quando F32/mixed estiver ativo)
-    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals)
+    const auto tInitPhase = SteadyClock::now();
+    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, skippedNoConst, skippedBadFactor)
     {
         std::vector<CandRef> localCands;
         std::vector<float> localCoeffsF32;
 
         #pragma omp for schedule(dynamic)
-        for (int i = 0; i < static_cast<int>(population.size()); ++i) {
-            Individual& ind = population[i];
-            if (!ind.dirty || ind.nconstants == 0) continue;
+        for (int i = 0; i < static_cast<int>(totalPop); ++i) {
+            Individual& ind = *allInds[static_cast<std::size_t>(i)];
+            if (!ind.dirty) continue;
+            if (ind.nconstants == 0) {
+                ++skippedNoConst;
+                continue;
+            }
 
-            initialCoeffsList[i] = ind.getConstants();
+            initialCoeffsList[static_cast<std::size_t>(i)] = ind.getConstants();
             double m0 = std::numeric_limits<double>::infinity();
 
             if (config.useJIT) {
@@ -1339,40 +1392,42 @@ void SymbolicRegression::optimizeCoefficients() {
                     auto tC = SteadyClock::now();
                     JIT jit = JIT::compileMSE(
                         ind.ast, vars, config.simdMode, config.enableFMA, false, sPrec);
-                    totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                    totalCompileSec += secSince(tC);
                     ++totalCompiles;
 
                     auto tE = SteadyClock::now();
                     if (sPrec == Precision::F32) {
-                        toFloatCoeffs(initialCoeffsList[i], localCoeffsF32);
+                        toFloatCoeffs(initialCoeffsList[static_cast<std::size_t>(i)], localCoeffsF32);
                         m0 = static_cast<double>(
                             jit.evalMSE(X_ptrs_f32_.data(), localCoeffsF32.data(), Y_f32_.data(), n));
                     } else {
-                        m0 = jit.evalMSE(X_ptrs_f64_.data(), initialCoeffsList[i].data(), Y.data(), n);
+                        m0 = jit.evalMSE(X_ptrs_f64_.data(), initialCoeffsList[static_cast<std::size_t>(i)].data(), Y.data(), n);
                     }
-                    totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                    totalEvalSec += secSince(tE);
                     ++totalEvals;
                 } catch (const std::runtime_error&) {
                     auto tE = SteadyClock::now();
-                    m0 = calculateMSEExact(ind, initialCoeffsList[i], sPrec);
-                    totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                    m0 = calculateMSEExact(ind, initialCoeffsList[static_cast<std::size_t>(i)], sPrec);
+                    totalEvalSec += secSince(tE);
                     ++totalEvals;
                 }
             } else {
                 auto tE = SteadyClock::now();
-                m0 = calculateMSEExact(ind, initialCoeffsList[i], sPrec);
-                totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                m0 = calculateMSEExact(ind, initialCoeffsList[static_cast<std::size_t>(i)], sPrec);
+                totalEvalSec += secSince(tE);
                 ++totalEvals;
             }
 
-            initialMses[i] = m0;
+            initialMses[static_cast<std::size_t>(i)] = m0;
 
+            const double bestKnownCost = bestKnownCostPerIsland[static_cast<std::size_t>(islandOf[static_cast<std::size_t>(i)])];
             const bool wayTooBad =
                 std::isfinite(bestKnownCost) &&
                 config.lbfgsSkipFactor > 0.0 &&
                 (!std::isfinite(m0) || m0 > bestKnownCost * config.lbfgsSkipFactor);
 
             if (wayTooBad || !std::isfinite(m0)) {
+                ++skippedBadFactor;
                 ind.cost = m0;
                 ind.costValid = !config.mixedPrecision;
             } else {
@@ -1385,35 +1440,65 @@ void SymbolicRegression::optimizeCoefficients() {
             candidates.insert(candidates.end(), localCands.begin(), localCands.end());
         }
     }
+    const double initScreenWall = secSince(tInitPhase);
 
     if (candidates.empty()) {
-        stats_.jitCompileThreadSec += totalCompileSec;
-        stats_.kernelEvalThreadSec += totalEvalSec;
-        stats_.jitCompilations += totalCompiles;
-        stats_.kernelEvaluations += totalEvals;
+        stats_.jitCompileThreadSec   += totalCompileSec;
+        stats_.kernelEvalThreadSec   += totalEvalSec;
+        stats_.jitCompilations       += totalCompiles;
+        stats_.kernelEvaluations     += totalEvals;
+        stats_.lbfgsInitScreenSec    += initScreenWall;
+        stats_.lbfgsSkippedNoConst   += skippedNoConst;
+        stats_.lbfgsSkippedBadFactor += skippedBadFactor;
+
+        g_lastLbfgsBreakdown.initScreenSec    += initScreenWall;
+        g_lastLbfgsBreakdown.skippedNoConst   += skippedNoConst;
+        g_lastLbfgsBreakdown.skippedBadFactor += skippedBadFactor;
+        g_lastLbfgsBreakdown.jitCompileSec    += totalCompileSec;
+        g_lastLbfgsBreakdown.kernelEvalSec    += totalEvalSec;
+        g_lastLbfgsBreakdown.jitCompiles      += totalCompiles;
+        g_lastLbfgsBreakdown.kernelEvals      += totalEvals;
         return;
     }
 
+    const auto tSortPrep = SteadyClock::now();
     std::sort(candidates.begin(), candidates.end(),
               [](const CandRef& a, const CandRef& b) { return a.estMse < b.estMse; });
 
-    std::vector<bool> isTopK(population.size(), false);
-    const int kLimit = std::min<int>(config.lbfgsTopK, static_cast<int>(candidates.size()));
-    for (int k = 0; k < kLimit; ++k) {
-        isTopK[candidates[static_cast<std::size_t>(k)].idx] = true;
+    // Marca Top-K por ilha para garantir orcamento justo de L-BFGS a cada ilha
+    std::vector<bool> isTopK(totalPop, false);
+    std::vector<int> topKCountPerIsland(islands.size(), 0);
+    for (const auto& c : candidates) {
+        const std::size_t isl = static_cast<std::size_t>(islandOf[static_cast<std::size_t>(c.flatIdx)]);
+        if (topKCountPerIsland[isl] < config.lbfgsTopK) {
+            isTopK[static_cast<std::size_t>(c.flatIdx)] = true;
+            ++topKCountPerIsland[isl];
+        }
     }
+    const double sortPrepWall = secSince(tSortPrep);
 
     const int probeIter = std::clamp(config.lbfgsProbeIter, 1, config.lbfgsMaxIter);
 
+    double probeWallSum = 0.0;
+    double fullWallSum = 0.0;
+    double postWallSum = 0.0;
+    std::uint64_t topKDirectFull = 0;
+    std::uint64_t probeRuns = 0;
+    std::uint64_t probePromoted = 0;
+    std::uint64_t probeRejected = 0;
+    std::uint64_t fullRuns = 0;
+
     // Fase 2: L-BFGS com sonda curta e promocao para candidatos bons/promissores
-    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, totalLbfgs)
+    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, totalLbfgs, \
+                                   probeWallSum, fullWallSum, postWallSum, \
+                                   topKDirectFull, probeRuns, probePromoted, probeRejected, fullRuns)
     {
         std::vector<float> coeffsF32Buf;
 
         #pragma omp for schedule(dynamic)
         for (std::size_t cIdx = 0; cIdx < candidates.size(); ++cIdx) {
-            const int i = candidates[cIdx].idx;
-            Individual& ind = population[i];
+            const std::size_t i = static_cast<std::size_t>(candidates[cIdx].flatIdx);
+            Individual& ind = *allInds[i];
             const double initialMSE = initialMses[i];
             const auto& initialCoeffs = initialCoeffsList[i];
 
@@ -1421,7 +1506,9 @@ void SymbolicRegression::optimizeCoefficients() {
                                      int maxIter,
                                      Precision stagePrec,
                                      std::vector<double>& outCoeffs,
-                                     double& outMSE) {
+                                     double& outMSE,
+                                     double& stageWallAcc) {
+                const auto tStage = SteadyClock::now();
                 auto checkFinite = [](const std::vector<double>& v, std::size_t expected) {
                     if (v.size() != expected) return false;
                     for (double x : v) {
@@ -1436,7 +1523,7 @@ void SymbolicRegression::optimizeCoefficients() {
                         auto tC = SteadyClock::now();
                         JIT jit = JIT::compileMSE(
                             ind.ast, vars, config.simdMode, config.enableFMA, false, stagePrec);
-                        totalCompileSec += std::chrono::duration<double>(SteadyClock::now() - tC).count();
+                        totalCompileSec += secSince(tC);
                         ++totalCompiles;
                         usedJIT = true;
 
@@ -1450,7 +1537,7 @@ void SymbolicRegression::optimizeCoefficients() {
                             } else {
                                 mse = jit.evalMSE(X_ptrs_f64_.data(), c.data(), Y.data(), n);
                             }
-                            totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                            totalEvalSec += secSince(tE);
                             ++totalEvals;
                             return mse;
                         };
@@ -1478,7 +1565,7 @@ void SymbolicRegression::optimizeCoefficients() {
                     auto exactEval = [&](const std::vector<double>& c) -> double {
                         auto tE = SteadyClock::now();
                         const double mse = calculateMSEExact(ind, c, stagePrec);
-                        totalEvalSec += std::chrono::duration<double>(SteadyClock::now() - tE).count();
+                        totalEvalSec += secSince(tE);
                         ++totalEvals;
                         return mse;
                     };
@@ -1498,6 +1585,7 @@ void SymbolicRegression::optimizeCoefficients() {
                                  ? exactEval(outCoeffs)
                                  : std::numeric_limits<double>::infinity();
                 }
+                stageWallAcc += secSince(tStage);
             };
 
             double optimizedMSE = std::numeric_limits<double>::infinity();
@@ -1505,27 +1593,37 @@ void SymbolicRegression::optimizeCoefficients() {
             Precision finalStagePrec = pPrec;
 
             if (isTopK[i] || probeIter >= config.lbfgsMaxIter) {
-                runLbfgsStage(initialCoeffs, config.lbfgsMaxIter, pPrec, optimizedCoeffs, optimizedMSE);
+                ++topKDirectFull;
+                ++fullRuns;
+                runLbfgsStage(initialCoeffs, config.lbfgsMaxIter, pPrec,
+                              optimizedCoeffs, optimizedMSE, fullWallSum);
                 finalStagePrec = pPrec;
             } else {
+                ++probeRuns;
                 std::vector<double> probeCoeffs;
                 double probeMSE = std::numeric_limits<double>::infinity();
-                runLbfgsStage(initialCoeffs, probeIter, sPrec, probeCoeffs, probeMSE);
+                runLbfgsStage(initialCoeffs, probeIter, sPrec,
+                              probeCoeffs, probeMSE, probeWallSum);
 
                 const bool improvedEnough =
                     std::isfinite(probeMSE) &&
                     probeMSE <= initialMSE * (1.0 - config.lbfgsImproveRatio);
 
                 if (improvedEnough && probeIter < config.lbfgsMaxIter) {
-                    runLbfgsStage(probeCoeffs, config.lbfgsMaxIter, pPrec, optimizedCoeffs, optimizedMSE);
+                    ++probePromoted;
+                    ++fullRuns;
+                    runLbfgsStage(probeCoeffs, config.lbfgsMaxIter, pPrec,
+                                  optimizedCoeffs, optimizedMSE, fullWallSum);
                     finalStagePrec = pPrec;
                 } else {
+                    ++probeRejected;
                     optimizedCoeffs = std::move(probeCoeffs);
                     optimizedMSE = probeMSE;
                     finalStagePrec = sPrec;
                 }
             }
 
+            const auto tPost = SteadyClock::now();
             if (std::isfinite(optimizedMSE) && optimizedMSE < initialMSE) {
                 ind.setConstants(optimizedCoeffs);
                 const bool changed = ind.simplify();
@@ -1535,14 +1633,64 @@ void SymbolicRegression::optimizeCoefficients() {
                 ind.cost = initialMSE;
                 ind.costValid = (sPrec == pPrec);
             }
+            postWallSum += secSince(tPost);
         }
     }
 
+    const int nThreads = std::max(1, omp_get_max_threads());
     stats_.jitCompileThreadSec += totalCompileSec;
     stats_.kernelEvalThreadSec += totalEvalSec;
-    stats_.jitCompilations += totalCompiles;
-    stats_.kernelEvaluations += totalEvals;
-    stats_.lbfgsCalls += totalLbfgs;
+    stats_.jitCompilations     += totalCompiles;
+    stats_.kernelEvaluations   += totalEvals;
+    stats_.lbfgsCalls          += totalLbfgs;
+
+    g_lastLbfgsBreakdown.initScreenSec     += initScreenWall;
+    g_lastLbfgsBreakdown.sortPrepSec       += sortPrepWall;
+    g_lastLbfgsBreakdown.probeSec          += probeWallSum / static_cast<double>(nThreads);
+    g_lastLbfgsBreakdown.fullSec           += fullWallSum / static_cast<double>(nThreads);
+    g_lastLbfgsBreakdown.postApplySec      += postWallSum / static_cast<double>(nThreads);
+    g_lastLbfgsBreakdown.jitCompileSec     += totalCompileSec;
+    g_lastLbfgsBreakdown.kernelEvalSec     += totalEvalSec;
+    g_lastLbfgsBreakdown.skippedNoConst    += skippedNoConst;
+    g_lastLbfgsBreakdown.skippedBadFactor  += skippedBadFactor;
+    g_lastLbfgsBreakdown.enteredCandidates += static_cast<std::uint64_t>(candidates.size());
+    g_lastLbfgsBreakdown.topKDirectFull    += topKDirectFull;
+    g_lastLbfgsBreakdown.probeRuns         += probeRuns;
+    g_lastLbfgsBreakdown.probePromoted     += probePromoted;
+    g_lastLbfgsBreakdown.probeRejected     += probeRejected;
+    g_lastLbfgsBreakdown.fullRuns          += fullRuns;
+    g_lastLbfgsBreakdown.jitCompiles       += totalCompiles;
+    g_lastLbfgsBreakdown.kernelEvals       += totalEvals;
+    g_lastLbfgsBreakdown.lbfgsCalls        += totalLbfgs;
+
+    stats_.lbfgsInitScreenSec     += initScreenWall;
+    stats_.lbfgsSortPrepSec       += sortPrepWall;
+    stats_.lbfgsProbeSec          += probeWallSum / static_cast<double>(nThreads);
+    stats_.lbfgsFullSec           += fullWallSum / static_cast<double>(nThreads);
+    stats_.lbfgsPostApplySec      += postWallSum / static_cast<double>(nThreads);
+    stats_.lbfgsSkippedNoConst    += skippedNoConst;
+    stats_.lbfgsSkippedBadFactor  += skippedBadFactor;
+    stats_.lbfgsEnteredCandidates += static_cast<std::uint64_t>(candidates.size());
+    stats_.lbfgsTopKDirectFull    += topKDirectFull;
+    stats_.lbfgsProbeRuns         += probeRuns;
+    stats_.lbfgsProbePromoted     += probePromoted;
+    stats_.lbfgsProbeRejected     += probeRejected;
+    stats_.lbfgsFullRuns          += fullRuns;
+
+    if (config.verbose) {
+        const auto& b = g_lastLbfgsBreakdown;
+        std::cout << "[L-BFGS Breakdown] init=" << b.initScreenSec << "s"
+                  << " | sort=" << b.sortPrepSec << "s"
+                  << " | probe~=" << b.probeSec << "s (" << b.probeRuns << " runs, "
+                  << b.probePromoted << " prom, " << b.probeRejected << " rej)"
+                  << " | full~=" << b.fullSec << "s (" << b.fullRuns << " runs, "
+                  << b.topKDirectFull << " topK)"
+                  << " | post~=" << b.postApplySec << "s"
+                  << " | skipNoC=" << b.skippedNoConst
+                  << " | skipFac=" << b.skippedBadFactor
+                  << " | jitC=" << b.jitCompiles << " (" << b.jitCompileSec << "s thr)"
+                  << " | evals=" << b.kernelEvals << " (" << b.kernelEvalSec << "s thr)\n";
+    }
 }
 
 void SymbolicRegression::updateFitness() {
@@ -1550,6 +1698,12 @@ void SymbolicRegression::updateFitness() {
     const double n = static_cast<double>(X.size());
     const double logN = std::log(std::max(n, 2.0));
     const Precision evalPrec = polishPrecision();
+
+    std::vector<Individual*> allInds;
+    allInds.reserve(islands.size() * static_cast<std::size_t>(config.populationSize));
+    for (auto& isl : islands) {
+        for (auto& ind : isl) allInds.push_back(&ind);
+    }
 
     double totalCompileSec = 0.0;
     double totalEvalSec = 0.0;
@@ -1559,8 +1713,8 @@ void SymbolicRegression::updateFitness() {
     #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals)
     {
         #pragma omp for schedule(dynamic)
-        for (int i = 0; i < static_cast<int>(population.size()); ++i) {
-            Individual& ind = population[i];
+        for (int i = 0; i < static_cast<int>(allInds.size()); ++i) {
+            Individual& ind = *allInds[static_cast<std::size_t>(i)];
             if (!ind.dirty) continue;
 
             if (!ind.costValid) {
@@ -1612,26 +1766,81 @@ void SymbolicRegression::updateFitness() {
 
     stats_.jitCompileThreadSec += totalCompileSec;
     stats_.kernelEvalThreadSec += totalEvalSec;
-    stats_.jitCompilations += totalCompiles;
-    stats_.kernelEvaluations += totalEvals;
+    stats_.jitCompilations     += totalCompiles;
+    stats_.kernelEvaluations   += totalEvals;
 }
 
 void SymbolicRegression::sortIndividuals() {
-    std::sort(population.begin(), population.end(),
-              [](const Individual& lhs, const Individual& rhs) {
-                  return lhs.getFitness() > rhs.getFitness();
-              });
+    for (auto& isl : islands) {
+        std::sort(isl.begin(), isl.end(),
+                  [](const Individual& lhs, const Individual& rhs) {
+                      return lhs.getFitness() > rhs.getFitness();
+                  });
+    }
 }
 
-std::size_t SymbolicRegression::tournamentSelection(std::mt19937& rng) const {
-    std::uniform_int_distribution<std::size_t> dist(0, population.size() - 1);
+void SymbolicRegression::migrateIslands() {
+    const std::size_t nIslands = islands.size();
+    if (nIslands <= 1 || config.migrationCount <= 0) return;
+
+    // 1) Coleta os melhores elites unicos de cada ilha
+    std::vector<std::vector<Individual>> outgoing(nIslands);
+    for (std::size_t k = 0; k < nIslands; ++k) {
+        std::unordered_set<std::string> seen;
+        for (const auto& ind : islands[k]) {
+            if (static_cast<int>(outgoing[k].size()) >= config.migrationCount) break;
+            if (!ind.ast) continue;
+            std::string repr = ind.ast->getString();
+            if (seen.insert(repr).second) {
+                outgoing[k].push_back(ind); // copia com dirty=false e costValid=true
+            }
+        }
+    }
+
+    // 2) Topologia em anel: ilha k -> (k + 1) % nIslands, substituindo os piores
+    for (std::size_t k = 0; k < nIslands; ++k) {
+        const std::size_t dst = (k + 1) % nIslands;
+        auto& dstPop = islands[dst];
+        if (dstPop.empty()) continue;
+
+        std::unordered_set<std::string> existingInDst;
+        for (const auto& ind : dstPop) {
+            if (ind.ast) existingInDst.insert(ind.ast->getString());
+        }
+
+        std::size_t replaceIdx = dstPop.size();
+        bool injected = false;
+        for (const auto& mig : outgoing[k]) {
+            if (replaceIdx == 0) break;
+            std::string repr = mig.ast->getString();
+            if (existingInDst.insert(repr).second) {
+                --replaceIdx;
+                dstPop[replaceIdx] = mig;
+                injected = true;
+            }
+        }
+
+        if (injected) {
+            std::sort(dstPop.begin(), dstPop.end(),
+                      [](const Individual& lhs, const Individual& rhs) {
+                          return lhs.getFitness() > rhs.getFitness();
+                      });
+        }
+    }
+
+    ++stats_.migrations;
+}
+
+std::size_t SymbolicRegression::tournamentSelection(const std::vector<Individual>& island,
+                                                    std::mt19937& rng) const {
+    std::uniform_int_distribution<std::size_t> dist(0, island.size() - 1);
     std::size_t bestIdx = dist(rng);
-    double bestFit = population[bestIdx].fitness;
+    double bestFit = island[bestIdx].fitness;
 
     for (int i = 1; i < config.tournamentSize; ++i) {
         std::size_t candidate = dist(rng);
-        if (population[candidate].fitness > bestFit) {
-            bestFit = population[candidate].fitness;
+        if (island[candidate].fitness > bestFit) {
+            bestFit = island[candidate].fitness;
             bestIdx = candidate;
         }
     }
@@ -1786,47 +1995,200 @@ void SymbolicRegression::crossPopulation() {
         popSize - maxElites,
         static_cast<std::size_t>(std::round(popSize * config.immigrantRate)));
 
-    std::vector<Individual> nextPop;
-    nextPop.reserve(popSize);
-
-    std::unordered_set<std::string> seenElites;
-    for (const auto& ind : population) {
-        if (nextPop.size() >= maxElites) break;
-        std::string repr = ind.ast->getString();
-        if (seenElites.insert(repr).second) {
-            nextPop.push_back(ind);
-        }
-    }
-
     auto& rng = threadRng();
-
     const int immMin = std::min(config.minInitDepth, 1);
     const int immMax = std::max(immMin, std::min(3, config.maxInitDepth));
     std::uniform_int_distribution<int> immDepthDist(immMin, immMax);
-    for (std::size_t i = 0; i < nImmigrants && nextPop.size() < popSize; ++i) {
-        nextPop.emplace_back(randomNode(immMin, immDepthDist(rng), 0, rng));
-    }
-
     std::bernoulli_distribution mutDist(config.mutationRate);
-    while (nextPop.size() < popSize) {
-        std::size_t p1 = tournamentSelection(rng);
-        std::size_t p2 = tournamentSelection(rng);
-        if (p1 == p2) {
-            p2 = (p1 + 1) % popSize;
+
+    for (auto& pop : islands) {
+        std::vector<Individual> nextPop;
+        nextPop.reserve(popSize);
+
+        std::unordered_set<std::string> seenElites;
+        for (const auto& ind : pop) {
+            if (nextPop.size() >= maxElites) break;
+            std::string repr = ind.ast->getString();
+            if (seenElites.insert(repr).second) {
+                nextPop.push_back(ind);
+            }
         }
 
-        auto [child1, child2] = crossover(population[p1], population[p2], rng);
+        for (std::size_t i = 0; i < nImmigrants && nextPop.size() < popSize; ++i) {
+            nextPop.emplace_back(randomNode(immMin, immDepthDist(rng), 0, rng));
+        }
 
-        if (mutDist(rng)) mutate(child1, rng);
-        nextPop.push_back(std::move(child1));
+        while (nextPop.size() < popSize) {
+            std::size_t p1 = tournamentSelection(pop, rng);
+            std::size_t p2 = tournamentSelection(pop, rng);
+            if (p1 == p2) {
+                p2 = (p1 + 1) % popSize;
+            }
 
-        if (nextPop.size() < popSize) {
-            if (mutDist(rng)) mutate(child2, rng);
-            nextPop.push_back(std::move(child2));
+            auto [child1, child2] = crossover(pop[p1], pop[p2], rng);
+
+            if (mutDist(rng)) mutate(child1, rng);
+            nextPop.push_back(std::move(child1));
+
+            if (nextPop.size() < popSize) {
+                if (mutDist(rng)) mutate(child2, rng);
+                nextPop.push_back(std::move(child2));
+            }
+        }
+
+        pop = std::move(nextPop);
+    }
+}
+void SymbolicRegression::pruneConstants(Individual& ind) {
+    if (!ind.ast || ind.nconstants == 0) return;
+
+    const std::size_t nSamples = X.size();
+    const double n = static_cast<double>(nSamples);
+    const double logN = std::log(std::max(n, 2.0));
+    const bool canUseJitF64 = config.useJIT && !X_ptrs_f64_.empty();
+    const int polishIter = std::max(15, std::min(30, config.lbfgsMaxIter));
+
+    auto evalMSE_F64 = [&](const Individual& cand, const std::vector<double>& coeffs) -> double {
+        if (canUseJitF64) {
+            try {
+                JIT jit = JIT::compileMSE(
+                    cand.ast, vars, config.simdMode, config.enableFMA, false, Precision::F64);
+                return coeffs.empty()
+                           ? jit.evalMSE(X_ptrs_f64_.data(), Y.data(), nSamples)
+                           : jit.evalMSE(X_ptrs_f64_.data(), coeffs.data(), Y.data(), nSamples);
+            } catch (const std::runtime_error&) {
+                // fallback para avaliacao exata na AST
+            }
+        }
+        return calculateMSEExact(cand, coeffs, Precision::F64);
+    };
+
+    auto computeFitnessBIC = [&](double mse, int nleafs) -> double {
+        if (!std::isfinite(mse)) return -std::numeric_limits<double>::infinity();
+        const double mseSafe = std::max(mse, 1e-16);
+        const double bic = n * std::log(mseSafe)
+                         + config.parsimonyWeight * static_cast<double>(nleafs) * logN;
+        return -bic;
+    };
+
+    auto polishF64 = [&](Individual& cand) -> double {
+        auto coeffs = cand.getConstants();
+        if (coeffs.empty()) {
+            return evalMSE_F64(cand, coeffs);
+        }
+
+        double bestMse = evalMSE_F64(cand, coeffs);
+        if (config.lbfgsMaxIter <= 0) return bestMse;
+
+        auto checkFinite = [](const std::vector<double>& v, std::size_t expected) {
+            if (v.size() != expected) return false;
+            for (double x : v) {
+                if (!std::isfinite(x)) return false;
+            }
+            return true;
+        };
+
+        std::vector<double> optCoeffs;
+        double optMse = std::numeric_limits<double>::infinity();
+        bool usedJIT = false;
+
+        if (canUseJitF64) {
+            try {
+                JIT jit = JIT::compileMSE(
+                    cand.ast, vars, config.simdMode, config.enableFMA, false, Precision::F64);
+                usedJIT = true;
+
+                auto lbfgsFunc = [&](const std::vector<double>& c) -> double {
+                    const double m = jit.evalMSE(X_ptrs_f64_.data(), c.data(), Y.data(), nSamples);
+                    return std::isfinite(m) ? m : 1e30;
+                };
+
+                const auto opts = lbfgs::Options::forF64(polishIter, config.lbfgsHistory);
+                optCoeffs = lbfgs::L_bfgs(lbfgsFunc, coeffs, opts).first;
+                if (checkFinite(optCoeffs, coeffs.size())) {
+                    optMse = jit.evalMSE(X_ptrs_f64_.data(), optCoeffs.data(), Y.data(), nSamples);
+                }
+            } catch (const std::runtime_error&) {
+                usedJIT = false;
+            }
+        }
+
+        if (!usedJIT) {
+            auto lbfgsFunc = [&](const std::vector<double>& c) -> double {
+                const double m = calculateMSEExact(cand, c, Precision::F64);
+                return std::isfinite(m) ? m : 1e30;
+            };
+            const auto opts = lbfgs::Options::forF64(polishIter, config.lbfgsHistory);
+            optCoeffs = lbfgs::L_bfgs(lbfgsFunc, coeffs, opts).first;
+            if (checkFinite(optCoeffs, coeffs.size())) {
+                optMse = calculateMSEExact(cand, optCoeffs, Precision::F64);
+            }
+        }
+
+        if (std::isfinite(optMse) && optMse < bestMse) {
+            cand.setConstants(optCoeffs);
+            cand.simplify();
+            return optMse;
+        }
+        return bestMse;
+    };
+
+    // Baseline exato em FP64
+    ind.simplify();
+    ind.cost = evalMSE_F64(ind, ind.getConstants());
+    ind.fitness = computeFitnessBIC(ind.cost, ind.nleafs);
+    ind.costValid = true;
+    ind.dirty = false;
+
+    static constexpr double kSnapTargets[3] = {0.0, 1.0, -1.0};
+
+    bool improved = true;
+    while (improved && ind.nconstants > 0) {
+        improved = false;
+        const auto baseCoeffs = ind.getConstants();
+
+        for (std::size_t idx = 0; idx < baseCoeffs.size(); ++idx) {
+            Individual bestCand;
+            bool foundSnap = false;
+
+            for (double target : kSnapTargets) {
+                if (std::abs(baseCoeffs[idx] - target) <= 1e-12) continue;
+
+                Individual cand(ind);
+                auto testCoeffs = baseCoeffs;
+                testCoeffs[idx] = target;
+                cand.setConstants(testCoeffs);
+
+                // So aceita o snap se ele realmente reduzir nos ou constantes na AST
+                if (!cand.simplify()) continue;
+
+                const double candMse = polishF64(cand);
+                if (!std::isfinite(candMse)) continue;
+
+                const double candFit = computeFitnessBIC(candMse, cand.nleafs);
+                const bool bicAccepted = (candFit >= ind.fitness);
+                const bool mseNegligible = (candMse <= std::max(ind.cost * 1.05, 1e-12));
+
+                if (bicAccepted || mseNegligible) {
+                    cand.cost = candMse;
+                    cand.fitness = candFit;
+                    cand.costValid = true;
+                    cand.dirty = false;
+
+                    if (!foundSnap || cand.fitness > bestCand.fitness) {
+                        bestCand = std::move(cand);
+                        foundSnap = true;
+                    }
+                }
+            }
+
+            if (foundSnap) {
+                ind = std::move(bestCand);
+                improved = true;
+                break; // reinicia o loop com o novo vetor de constantes
+            }
         }
     }
-
-    population = std::move(nextPop);
 }
 
 Individual SymbolicRegression::run() {
@@ -1836,6 +2198,7 @@ Individual SymbolicRegression::run() {
     };
 
     stats_ = SRStats{};
+    g_lastLbfgsBreakdown = LbfgsDetailedBreakdown{};
     const auto tRunStart = SteadyClock::now();
 
     if (config.verbose && config.useJIT) {
@@ -1852,6 +2215,7 @@ Individual SymbolicRegression::run() {
         std::cout << "[SR] JIT FUSED_SSE ativo: mode=" << JIT::modeName(resolved)
                   << " | prec=" << precLabel
                   << " | fma=" << (config.enableFMA ? "ON" : "OFF")
+                  << " | islands=" << config.numIslands
                   << " | arena=" << (arenaOk ? "ON" : "FALLBACK") << '\n';
     }
 
@@ -1881,21 +2245,44 @@ Individual SymbolicRegression::run() {
         double sortTime = elapsedSec(tSort);
         stats_.sortSec += sortTime;
 
+        if (config.numIslands > 1 &&
+            config.migrationInterval > 0 &&
+            config.migrationCount > 0 &&
+            ((gen + 1) % config.migrationInterval == 0)) {
+            auto tMig = SteadyClock::now();
+            migrateIslands();
+            stats_.migrateSec += elapsedSec(tMig);
+        }
+
+        const Individual& best = bestIndividual();
+
+        if (config.onGeneration) {
+            config.onGeneration(
+                gen + 1,
+                config.maxGenerations,
+                best.cost,
+                best.nnodes,
+                best.depth,
+                best.nconstants,
+                best.ast ? best.ast->getString() : "<null>"
+            );
+        }
+
         if (config.verbose) {
             std::cout << "===================================================================\n"
-                      << "Generation " << gen << '\n'
-                      << "Best           : " << population[0].ast->getString() << '\n'
-                      << "Cost (MSE)     : " << population[0].cost << '\n'
-                      << "Fitness (-BIC) : " << population[0].fitness
-                      << " (leafs=" << population[0].nleafs
-                      << ", consts=" << population[0].nconstants << ")\n"
+                      << "Generation " << gen << " (islands=" << config.numIslands << ")\n"
+                      << "Best           : " << best.ast->getString() << '\n'
+                      << "Cost (MSE)     : " << best.cost << '\n'
+                      << "Fitness (-BIC) : " << best.fitness
+                      << " (leafs=" << best.nleafs
+                      << ", consts=" << best.nconstants << ")\n"
                       << "Timings (s)    : simp=" << simpTime
                       << " | opt=" << optTime
                       << " | fit=" << fitTime
                       << " | sort=" << sortTime << '\n';
         }
 
-        if (population[0].cost <= config.targetCost) {
+        if (best.cost <= config.targetCost) {
             if (config.verbose) {
                 std::cout << "Converged at generation " << gen << ".\n";
             }
@@ -1903,8 +2290,8 @@ Individual SymbolicRegression::run() {
         }
 
         if (config.earlyStopPatience > 0) {
-            if (population[0].fitness > bestFitnessEver + 1e-4) {
-                bestFitnessEver = population[0].fitness;
+            if (best.fitness > bestFitnessEver + 1e-4) {
+                bestFitnessEver = best.fitness;
                 stagnantGens = 0;
             } else if (++stagnantGens >= config.earlyStopPatience) {
                 if (config.verbose) {
@@ -1922,6 +2309,8 @@ Individual SymbolicRegression::run() {
         }
     }
 
+    Individual champion = bestIndividual();
+    pruneConstants(champion);
     stats_.totalSec = elapsedSec(tRunStart);
-    return population[0];
+    return champion;
 }

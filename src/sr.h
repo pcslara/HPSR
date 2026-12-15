@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <random>
 #include <string>
@@ -37,7 +38,7 @@ enum class OpType : int {
 };
 
 struct SRConfig {
-    int populationSize = 80;
+    int populationSize = 80;            // tamanho da populacao por ilha
     int maxGenerations = 200;
     int elitismCount = 3;
     int tournamentSize = 3;
@@ -64,6 +65,12 @@ struct SRConfig {
     int lbfgsTopK = 16;                 // top-K por MSE inicial que recebem teto completo
     double lbfgsSkipFactor = 1e4;       // pula L-BFGS se initialMSE > bestCost * lbfgsSkipFactor
     double lbfgsImproveRatio = 0.075;   // exige >=7.5% de reducao na sonda para continuar ate lbfgsMaxIter
+
+    int numIslands = 1;                 // numero de subpopulacoes independentes
+    int migrationInterval = 10;         // migra a cada N geracoes
+    int migrationCount = 2;             // quantos elites migram por ilha
+
+    std::function<void(int gen, int maxGen, double bestCost, int nodes, int depth, int nconst, const std::string& expr)> onGeneration = nullptr;
 };
 
 struct SRStats {
@@ -74,6 +81,7 @@ struct SRStats {
     double fitSec = 0.0;
     double sortSec = 0.0;
     double crossSec = 0.0;
+    double migrateSec = 0.0;
 
     // Tempo acumulado entre threads OpenMP (dividir por num_threads para tempo de parede)
     double jitCompileThreadSec = 0.0;
@@ -81,6 +89,23 @@ struct SRStats {
     std::uint64_t jitCompilations = 0;
     std::uint64_t kernelEvaluations = 0;
     std::uint64_t lbfgsCalls = 0;
+    std::uint64_t migrations = 0;
+
+    // Breakdown detalhado de optimizeCoefficients()
+    double lbfgsInitScreenSec = 0.0;
+    double lbfgsSortPrepSec   = 0.0;
+    double lbfgsProbeSec      = 0.0;
+    double lbfgsFullSec       = 0.0;
+    double lbfgsPostApplySec  = 0.0;
+
+    std::uint64_t lbfgsSkippedNoConst    = 0;
+    std::uint64_t lbfgsSkippedBadFactor  = 0;
+    std::uint64_t lbfgsEnteredCandidates = 0;
+    std::uint64_t lbfgsTopKDirectFull    = 0;
+    std::uint64_t lbfgsProbeRuns         = 0;
+    std::uint64_t lbfgsProbePromoted     = 0;
+    std::uint64_t lbfgsProbeRejected     = 0;
+    std::uint64_t lbfgsFullRuns          = 0;
 };
 
 struct NodeSlot {
@@ -118,7 +143,6 @@ public:
     void setConstants(const std::vector<double>& constants);
     void updateTreeStats();
 
-    // Retorna true se a simplificacao alterou o numero de nos ou constantes
     bool simplify();
 
     void computeCost(const std::vector<std::vector<double>>& X,
@@ -183,14 +207,12 @@ private:
 
 class SymbolicRegression {
 public:
-    // Construtor padrao (entrada FP64; gera buffers FP32 automaticamente se F32/mixed estiver ativo)
     SymbolicRegression(const std::vector<std::string>& vars,
                        const std::vector<std::string>& allowedOpStrings,
                        std::vector<std::vector<double>> X,
                        std::vector<double> Y,
                        SRConfig config = {});
 
-    // Construtor nativo FP32 (evita conversao previa no chamador)
     SymbolicRegression(const std::vector<std::string>& vars,
                        const std::vector<std::string>& allowedOpStrings,
                        const std::vector<std::vector<float>>& X,
@@ -202,21 +224,30 @@ public:
 
     Individual run();
 
-    const Individual& bestIndividual() const { return population.front(); }
+    void pruneConstants(Individual& ind);
+
+    const Individual& bestIndividual() const {
+        const Individual* best = &islands.front().front();
+        for (const auto& isl : islands) {
+            if (!isl.empty() && isl.front().getFitness() > best->getFitness()) {
+                best = &isl.front();
+            }
+        }
+        return *best;
+    }
+
     const SRStats& stats() const noexcept { return stats_; }
 
 private:
     SRConfig config;
     SRStats stats_;
-    std::vector<Individual> population;
+    std::vector<std::vector<Individual>> islands;
 
-    // Dados em precisao dupla (FP64)
     std::vector<std::vector<double>> X;
     std::vector<double> Y;
     std::vector<std::vector<double>> X_cols_f64_;
     std::vector<const double*> X_ptrs_f64_;
 
-    // Dados em precisao simples (FP32)
     std::vector<std::vector<float>> X_cols_f32_;
     std::vector<const float*> X_ptrs_f32_;
     std::vector<float> Y_f32_;
@@ -259,7 +290,8 @@ private:
     void optimizeCoefficients();
     void updateFitness();
     void sortIndividuals();
-    std::size_t tournamentSelection(std::mt19937& rng) const;
+    void migrateIslands();
+    std::size_t tournamentSelection(const std::vector<Individual>& island, std::mt19937& rng) const;
     std::pair<Individual, Individual> crossover(const Individual& p1,
                                                 const Individual& p2,
                                                 std::mt19937& rng) const;
