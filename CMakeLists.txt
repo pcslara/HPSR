@@ -19,6 +19,8 @@ set(HPSR_CORE_SOURCES
     src/ast.cpp
     src/jit.cpp
     src/lbfgs.cpp
+    src/bfgs.cpp
+    src/nelder_mead.cpp
     src/rpn_eval.cpp
     src/sr.cpp
     src/utils.cpp

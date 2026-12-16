@@ -13,6 +13,8 @@
 #include <omp.h>
 
 #include "lbfgs.h"
+#include "bfgs.h"
+#include "nelder_mead.h"
 #include "utils.h"
 
 namespace {
@@ -861,7 +863,7 @@ bool Individual::simplifyDiv(BaseNode*& node) {
     }
 
     const double denConst = extractConstSumOnly(div->right, 1.0);
-    if (std::isfinite(denConst) && std::abs(denConst) > 1e-4 && std::abs(denConst) < 1e6) {
+    if (std::isfinite(denConst) && std::abs(denConst) > 1e-8 && std::abs(denConst) < 1e30) {
         const double invScale = 1.0 / denConst;
         if (std::isfinite(invScale) && std::abs(invScale - 1.0) > 1e-6) {
             BaseNode* num = div->left;
@@ -1223,53 +1225,103 @@ BaseNode* SymbolicRegression::makeUnaryNode(OpType op, BaseNode* child) {
     }
 }
 
+bool SymbolicRegression::violatesNestedConstraints(const BaseNode* node,
+                                                   bool inTrig,
+                                                   bool inExpLog) noexcept {
+    if (!node) return false;
+
+    const bool isTrig =
+        dynamic_cast<const SinNode*>(node) != nullptr ||
+        dynamic_cast<const CosNode*>(node) != nullptr ||
+        dynamic_cast<const TanhNode*>(node) != nullptr;
+
+    const bool isExpLog =
+        dynamic_cast<const ExpNode*>(node) != nullptr ||
+        dynamic_cast<const LogNode*>(node) != nullptr;
+
+    if ((inTrig && isTrig) || (inExpLog && isExpLog)) {
+        return true;
+    }
+
+    const bool nextTrig = inTrig || isTrig;
+    const bool nextExpLog = inExpLog || isExpLog;
+
+    if (auto* bin = dynamic_cast<const BinaryNode*>(node)) {
+        return violatesNestedConstraints(bin->left, nextTrig, nextExpLog) ||
+               violatesNestedConstraints(bin->right, nextTrig, nextExpLog);
+    }
+    if (auto* un = dynamic_cast<const UnaryNode*>(node)) {
+        return violatesNestedConstraints(un->child, nextTrig, nextExpLog);
+    }
+    return false;
+}
+
+BaseNode* SymbolicRegression::randomNodeConstrained(int minDepth,
+                                                    int maxDepth,
+                                                    int currDepth,
+                                                    std::mt19937& rng,
+                                                    bool inTrig,
+                                                    bool inExpLog) const {
+    auto makeLeaf = [&]() -> BaseNode* {
+        if (std::bernoulli_distribution(0.5)(rng)) {
+            std::uniform_real_distribution<double> valDist(-5.0, 5.0);
+            return new ConstantNode(valDist(rng), -1);
+        }
+        std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
+        return new VariableNode(static_cast<int>(varDist(rng)));
+    };
+
+    if (currDepth >= maxDepth ||
+        (currDepth >= minDepth && std::bernoulli_distribution(0.30)(rng))) {
+        return makeLeaf();
+    }
+
+    std::vector<OpType> validUnary;
+    validUnary.reserve(allowedUnaryOps_.size());
+    for (OpType op : allowedUnaryOps_) {
+        const bool opTrig = (op == OpType::SIN || op == OpType::COS || op == OpType::TANH);
+        const bool opExpLog = (op == OpType::EXP || op == OpType::LOG);
+        if (config.forbidNestedTranscendentals &&
+            ((inTrig && opTrig) || (inExpLog && opExpLog))) {
+            continue;
+        }
+        validUnary.push_back(op);
+    }
+
+    const bool hasBin = !allowedBinaryOps_.empty();
+    const bool hasUn = !validUnary.empty();
+    if (!hasBin && !hasUn) {
+        return makeLeaf();
+    }
+
+    bool chooseUnary = false;
+    if (hasBin && hasUn) {
+        chooseUnary = std::bernoulli_distribution(0.30)(rng);
+    } else {
+        chooseUnary = hasUn;
+    }
+
+    if (chooseUnary) {
+        std::uniform_int_distribution<std::size_t> d(0, validUnary.size() - 1);
+        const OpType op = validUnary[d(rng)];
+        const bool nextTrig = inTrig || (op == OpType::SIN || op == OpType::COS || op == OpType::TANH);
+        const bool nextExpLog = inExpLog || (op == OpType::EXP || op == OpType::LOG);
+        BaseNode* child = randomNodeConstrained(minDepth, maxDepth, currDepth + 1, rng, nextTrig, nextExpLog);
+        return makeUnaryNode(op, child);
+    }
+
+    std::uniform_int_distribution<std::size_t> d(0, allowedBinaryOps_.size() - 1);
+    const OpType op = allowedBinaryOps_[d(rng)];
+    BaseNode* left = randomNodeConstrained(minDepth, maxDepth, currDepth + 1, rng, inTrig, inExpLog);
+    BaseNode* right = randomNodeConstrained(minDepth, maxDepth, currDepth + 1, rng, inTrig, inExpLog);
+    return makeBinaryNode(op, left, right);
+}
+
 BaseNode* SymbolicRegression::randomNode(int minDepth,
                                          int maxDepth,
                                          int currDepth,
                                          std::mt19937& rng) const {
-    auto pickInternalOp = [&]() -> std::pair<bool, OpType> {
-        const bool hasBin = !allowedBinaryOps_.empty();
-        const bool hasUn  = !allowedUnaryOps_.empty();
-        bool chooseUnary = false;
-        if (hasBin && hasUn) {
-            chooseUnary = std::bernoulli_distribution(0.30)(rng);
-        } else {
-            chooseUnary = hasUn;
-        }
-        if (chooseUnary) {
-            std::uniform_int_distribution<std::size_t> d(0, allowedUnaryOps_.size() - 1);
-            return {true, allowedUnaryOps_[d(rng)]};
-        }
-        std::uniform_int_distribution<std::size_t> d(0, allowedBinaryOps_.size() - 1);
-        return {false, allowedBinaryOps_[d(rng)]};
-    };
-
-    if (currDepth >= maxDepth) {
-        if (std::bernoulli_distribution(0.5)(rng)) {
-            std::uniform_real_distribution<double> valDist(-5.0, 5.0);
-            return new ConstantNode(valDist(rng), -1);
-        }
-        std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
-        return new VariableNode(static_cast<int>(varDist(rng)));
-    }
-
-    if (currDepth >= minDepth && std::bernoulli_distribution(0.30)(rng)) {
-        if (std::bernoulli_distribution(0.5)(rng)) {
-            std::uniform_real_distribution<double> valDist(-5.0, 5.0);
-            return new ConstantNode(valDist(rng), -1);
-        }
-        std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
-        return new VariableNode(static_cast<int>(varDist(rng)));
-    }
-
-    const auto [isUnary, op] = pickInternalOp();
-    if (isUnary) {
-        BaseNode* child = randomNode(minDepth, maxDepth, currDepth + 1, rng);
-        return makeUnaryNode(op, child);
-    }
-    BaseNode* left = randomNode(minDepth, maxDepth, currDepth + 1, rng);
-    BaseNode* right = randomNode(minDepth, maxDepth, currDepth + 1, rng);
-    return makeBinaryNode(op, left, right);
+    return randomNodeConstrained(minDepth, maxDepth, currDepth, rng, false, false);
 }
 
 double SymbolicRegression::calculateMSEExact(const Individual& ind,
@@ -1321,6 +1373,63 @@ void SymbolicRegression::simplifyPopulation() {
         }
     }
 }
+
+namespace {
+
+inline OptimizerType resolveIslandOptimizer(OptimizerType mode,
+                                            int islandIdx,
+                                            std::size_t dim,
+                                            int bfgsMaxDim) noexcept {
+    OptimizerType chosen = mode;
+    if (mode == OptimizerType::MIXED_ISLANDS) {
+        // Distribuicao ciclica entre ilhas:
+        // 0, 3, 6... -> BFGS Denso (polimento forte, desacopla escalas)
+        // 1, 4, 7... -> Nelder-Mead (livre de derivadas, atravessa polos)
+        // 2, 5, 8... -> L-BFGS (leve e escalavel)
+        switch (islandIdx % 3) {
+            case 0: chosen = OptimizerType::BFGS; break;
+            case 1: chosen = OptimizerType::NELDER_MEAD; break;
+            default: chosen = OptimizerType::LBFGS; break;
+        }
+    }
+    if (chosen == OptimizerType::BFGS && static_cast<int>(dim) > bfgsMaxDim) {
+        return OptimizerType::LBFGS;
+    }
+    return chosen;
+}
+
+template <typename EvalFn>
+std::vector<double> runConstantOptimizer(OptimizerType opt,
+                                         EvalFn&& eval,
+                                         const std::vector<double>& x0,
+                                         int maxIter,
+                                         int lbfgsHistory,
+                                         Precision stagePrec) {
+    const bool isF32 = (stagePrec == Precision::F32);
+    switch (opt) {
+        case OptimizerType::BFGS: {
+            const auto opts = isF32 ? bfgs::Options::forF32(maxIter)
+                                    : bfgs::Options::forF64(maxIter);
+            return bfgs::BFGS(std::forward<EvalFn>(eval), x0, opts).first;
+        }
+        case OptimizerType::NELDER_MEAD: {
+            const int factor = isF32 ? 2 : 3;
+            const int nmIter = std::max(maxIter * factor,
+                                        maxIter * static_cast<int>(x0.size()));
+            const auto opts = isF32 ? nelder_mead::Options::forF32(nmIter)
+                                    : nelder_mead::Options::forF64(nmIter);
+            return nelder_mead::NelderMead(std::forward<EvalFn>(eval), x0, opts).first;
+        }
+        case OptimizerType::LBFGS:
+        default: {
+            const auto opts = isF32 ? lbfgs::Options::forF32(maxIter, lbfgsHistory)
+                                    : lbfgs::Options::forF64(maxIter, lbfgsHistory);
+            return lbfgs::L_bfgs(std::forward<EvalFn>(eval), x0, opts).first;
+        }
+    }
+}
+
+} // namespace
 
 void SymbolicRegression::optimizeCoefficients() {
     if (config.lbfgsMaxIter <= 0) return;
@@ -1488,7 +1597,7 @@ void SymbolicRegression::optimizeCoefficients() {
     std::uint64_t probeRejected = 0;
     std::uint64_t fullRuns = 0;
 
-    // Fase 2: L-BFGS com sonda curta e promocao para candidatos bons/promissores
+    // Fase 2: L-BFGS/BFGS/NM com sonda curta e promocao para candidatos bons/promissores
     #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, totalLbfgs, \
                                    probeWallSum, fullWallSum, postWallSum, \
                                    topKDirectFull, probeRuns, probePromoted, probeRejected, fullRuns)
@@ -1499,8 +1608,11 @@ void SymbolicRegression::optimizeCoefficients() {
         for (std::size_t cIdx = 0; cIdx < candidates.size(); ++cIdx) {
             const std::size_t i = static_cast<std::size_t>(candidates[cIdx].flatIdx);
             Individual& ind = *allInds[i];
+            const int islandIdx = islandOf[i];
             const double initialMSE = initialMses[i];
             const auto& initialCoeffs = initialCoeffsList[i];
+            const OptimizerType islandOpt = resolveIslandOptimizer(
+                config.optimizer, islandIdx, initialCoeffs.size(), config.bfgsMaxDim);
 
             auto runLbfgsStage = [&](const std::vector<double>& startCoeffs,
                                      int maxIter,
@@ -1548,11 +1660,9 @@ void SymbolicRegression::optimizeCoefficients() {
                         };
 
                         ++totalLbfgs;
-                        const lbfgs::Options lbfgsOpts = (stagePrec == Precision::F32)
-                            ? lbfgs::Options::forF32(maxIter, config.lbfgsHistory)
-                            : lbfgs::Options::forF64(maxIter, config.lbfgsHistory);
-
-                        outCoeffs = lbfgs::L_bfgs(lbfgsFunc, startCoeffs, lbfgsOpts).first;
+                        outCoeffs = runConstantOptimizer(
+                            islandOpt, lbfgsFunc, startCoeffs, maxIter,
+                            config.lbfgsHistory, stagePrec);
                         outMSE = checkFinite(outCoeffs, startCoeffs.size())
                                      ? exactEval(outCoeffs)
                                      : std::numeric_limits<double>::infinity();
@@ -1576,11 +1686,9 @@ void SymbolicRegression::optimizeCoefficients() {
                     };
 
                     ++totalLbfgs;
-                    const lbfgs::Options lbfgsOpts = (stagePrec == Precision::F32)
-                        ? lbfgs::Options::forF32(maxIter, config.lbfgsHistory)
-                        : lbfgs::Options::forF64(maxIter, config.lbfgsHistory);
-
-                    outCoeffs = lbfgs::L_bfgs(lbfgsFunc, startCoeffs, lbfgsOpts).first;
+                    outCoeffs = runConstantOptimizer(
+                        islandOpt, lbfgsFunc, startCoeffs, maxIter,
+                        config.lbfgsHistory, stagePrec);
                     outMSE = checkFinite(outCoeffs, startCoeffs.size())
                                  ? exactEval(outCoeffs)
                                  : std::numeric_limits<double>::infinity();
@@ -1831,6 +1939,41 @@ void SymbolicRegression::migrateIslands() {
     ++stats_.migrations;
 }
 
+void SymbolicRegression::updateGlobalHallOfFame() {
+    for (const auto& isl : islands) {
+        for (const auto& ind : isl) {
+            if (!ind.ast || !std::isfinite(ind.cost) || !std::isfinite(ind.fitness)) {
+                continue;
+            }
+
+            auto it = globalHallOfFame_.find(ind.nnodes);
+            if (it == globalHallOfFame_.end() || ind.cost < it->second.cost) {
+                globalHallOfFame_[ind.nnodes] = ind;
+            }
+
+            if (!hasGlobalBest_ || ind.fitness > globalBest_.fitness) {
+                globalBest_ = ind;
+                hasGlobalBest_ = true;
+            }
+        }
+    }
+}
+
+void SymbolicRegression::resetIsland(std::size_t islandIdx) {
+    auto& pop = islands[islandIdx];
+    auto& rng = threadRng();
+    std::uniform_int_distribution<int> depthDist(config.minInitDepth, config.maxInitDepth);
+
+    pop.clear();
+    pop.reserve(static_cast<std::size_t>(config.populationSize));
+    for (int i = 0; i < config.populationSize; ++i) {
+        int maxD = depthDist(rng);
+        pop.emplace_back(randomNode(config.minInitDepth, maxD, 0, rng));
+    }
+
+    ++stats_.islandResets;
+}
+
 std::size_t SymbolicRegression::tournamentSelection(const std::vector<Individual>& island,
                                                     std::mt19937& rng) const {
     std::uniform_int_distribution<std::size_t> dist(0, island.size() - 1);
@@ -1870,6 +2013,11 @@ std::pair<Individual, Individual> SymbolicRegression::crossover(const Individual
         if (s1.depth + s2.subtreeHeight <= config.maxTreeDepth &&
             s2.depth + s1.subtreeHeight <= config.maxTreeDepth) {
             std::swap(*s1.ptr, *s2.ptr);
+            if (config.forbidNestedTranscendentals &&
+                (violatesNestedConstraints(c1.ast) || violatesNestedConstraints(c2.ast))) {
+                std::swap(*s1.ptr, *s2.ptr);
+                continue;
+            }
             c1.updateTreeStats();
             c2.updateTreeStats();
             c1.dirty = true;
@@ -1884,6 +2032,11 @@ std::pair<Individual, Individual> SymbolicRegression::crossover(const Individual
 }
 
 void SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
+    Individual backup;
+    if (config.forbidNestedTranscendentals) {
+        backup = ind;
+    }
+
     auto slots = ind.collectSlots();
     if (slots.empty()) return;
 
@@ -1892,6 +2045,7 @@ void SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
 
     bool applied = false;
 
+    // 1. Hoist mutation (encolhe a arvore promovendo um filho)
     if (roll < config.hoistMutationProb) {
         std::vector<std::size_t> internalIdx;
         internalIdx.reserve(slots.size());
@@ -1926,7 +2080,63 @@ void SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
         }
     }
 
-    if (!applied && roll < config.hoistMutationProb + config.subtreeMutationProb) {
+    // 2. Insert / Wrap mutation (encapsula um no existente sem destrui-lo)
+    if (!applied && roll < config.hoistMutationProb + config.insertMutationProb) {
+        const bool hasBin = !allowedBinaryOps_.empty();
+        const bool hasUn  = !allowedUnaryOps_.empty();
+
+        if (hasBin || hasUn) {
+            std::vector<std::size_t> eligibleIdx;
+            eligibleIdx.reserve(slots.size());
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].depth + slots[i].subtreeHeight + 1 <= config.maxTreeDepth) {
+                    eligibleIdx.push_back(i);
+                }
+            }
+
+            if (!eligibleIdx.empty()) {
+                std::uniform_int_distribution<std::size_t> pickDist(0, eligibleIdx.size() - 1);
+                const NodeSlot& target = slots[eligibleIdx[pickDist(rng)]];
+                BaseNode* current = *target.ptr;
+
+                bool chooseUnary = false;
+                if (hasBin && hasUn) {
+                    chooseUnary = std::bernoulli_distribution(0.30)(rng);
+                } else {
+                    chooseUnary = hasUn;
+                }
+
+                if (chooseUnary) {
+                    std::uniform_int_distribution<std::size_t> opDist(
+                        0, allowedUnaryOps_.size() - 1);
+                    *target.ptr = makeUnaryNode(allowedUnaryOps_[opDist(rng)], current);
+                } else {
+                    std::uniform_int_distribution<std::size_t> opDist(
+                        0, allowedBinaryOps_.size() - 1);
+                    const OpType op = allowedBinaryOps_[opDist(rng)];
+
+                    // 75% folha simples (var/const); 25% mini-subarvore (profundidade 1) se couber
+                    const int siblingMaxDepth =
+                        (target.depth + 2 <= config.maxTreeDepth &&
+                         std::bernoulli_distribution(0.25)(rng))
+                            ? 1
+                            : 0;
+                    BaseNode* sibling = randomNode(0, siblingMaxDepth, 0, rng);
+
+                    if (std::bernoulli_distribution(0.5)(rng)) {
+                        *target.ptr = makeBinaryNode(op, current, sibling);
+                    } else {
+                        *target.ptr = makeBinaryNode(op, sibling, current);
+                    }
+                }
+                applied = true;
+            }
+        }
+    }
+
+    // 3. Subtree mutation (substitui uma subarvore por outra aleatoria)
+    if (!applied &&
+        roll < config.hoistMutationProb + config.insertMutationProb + config.subtreeMutationProb) {
         std::uniform_int_distribution<std::size_t> slotDist(0, slots.size() - 1);
         const NodeSlot& target = slots[slotDist(rng)];
         int remainingDepth = std::max(0, config.maxTreeDepth - target.depth);
@@ -1936,6 +2146,7 @@ void SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
         applied = true;
     }
 
+    // 4. Point mutation (troca operador, perturba constante ou troca variavel)
     if (!applied) {
         std::uniform_int_distribution<std::size_t> slotDist(0, slots.size() - 1);
         const NodeSlot& target = slots[slotDist(rng)];
@@ -1964,8 +2175,17 @@ void SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
             }
         } else if (auto* c = dynamic_cast<ConstantNode*>(current)) {
             if (std::bernoulli_distribution(0.8)(rng)) {
-                std::normal_distribution<double> noise(0.0, 1.0);
-                c->value += noise(rng);
+                if (std::bernoulli_distribution(0.5)(rng)) {
+                    std::normal_distribution<double> noise(0.0, 1.0);
+                    c->value += noise(rng);
+                } else {
+                    std::uniform_real_distribution<double> scale(0.5, 1.5);
+                    c->value *= scale(rng);
+                }
+                if (std::bernoulli_distribution(0.10)(rng)) {
+                    c->value = -c->value;
+                }
+                c->value = std::clamp(c->value, -1e4, 1e4);
             } else {
                 std::uniform_int_distribution<std::size_t> varDist(0, vars.size() - 1);
                 delete c;
@@ -1981,6 +2201,11 @@ void SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
                 *target.ptr = new ConstantNode(valDist(rng), -1);
             }
         }
+    }
+
+    if (config.forbidNestedTranscendentals && violatesNestedConstraints(ind.ast)) {
+        ind = std::move(backup);
+        return;
     }
 
     ind.updateTreeStats();
@@ -2039,6 +2264,7 @@ void SymbolicRegression::crossPopulation() {
         pop = std::move(nextPop);
     }
 }
+
 void SymbolicRegression::pruneConstants(Individual& ind) {
     if (!ind.ast || ind.nconstants == 0) return;
 
@@ -2046,7 +2272,7 @@ void SymbolicRegression::pruneConstants(Individual& ind) {
     const double n = static_cast<double>(nSamples);
     const double logN = std::log(std::max(n, 2.0));
     const bool canUseJitF64 = config.useJIT && !X_ptrs_f64_.empty();
-    const int polishIter = std::max(15, std::min(30, config.lbfgsMaxIter));
+    const int polishIter = std::max(20, std::min(50, config.lbfgsMaxIter));
 
     auto evalMSE_F64 = [&](const Individual& cand, const std::vector<double>& coeffs) -> double {
         if (canUseJitF64) {
@@ -2088,6 +2314,9 @@ void SymbolicRegression::pruneConstants(Individual& ind) {
             return true;
         };
 
+        const OptimizerType polishOpt = resolveIslandOptimizer(
+            OptimizerType::BFGS, 0, coeffs.size(), config.bfgsMaxDim);
+
         std::vector<double> optCoeffs;
         double optMse = std::numeric_limits<double>::infinity();
         bool usedJIT = false;
@@ -2098,13 +2327,15 @@ void SymbolicRegression::pruneConstants(Individual& ind) {
                     cand.ast, vars, config.simdMode, config.enableFMA, false, Precision::F64);
                 usedJIT = true;
 
-                auto lbfgsFunc = [&](const std::vector<double>& c) -> double {
+                auto optFunc = [&](const std::vector<double>& c) -> double {
                     const double m = jit.evalMSE(X_ptrs_f64_.data(), c.data(), Y.data(), nSamples);
                     return std::isfinite(m) ? m : 1e30;
                 };
 
-                const auto opts = lbfgs::Options::forF64(polishIter, config.lbfgsHistory);
-                optCoeffs = lbfgs::L_bfgs(lbfgsFunc, coeffs, opts).first;
+                optCoeffs = runConstantOptimizer(
+                    polishOpt, optFunc, coeffs, polishIter,
+                    config.lbfgsHistory, Precision::F64);
+
                 if (checkFinite(optCoeffs, coeffs.size())) {
                     optMse = jit.evalMSE(X_ptrs_f64_.data(), optCoeffs.data(), Y.data(), nSamples);
                 }
@@ -2114,12 +2345,15 @@ void SymbolicRegression::pruneConstants(Individual& ind) {
         }
 
         if (!usedJIT) {
-            auto lbfgsFunc = [&](const std::vector<double>& c) -> double {
+            auto optFunc = [&](const std::vector<double>& c) -> double {
                 const double m = calculateMSEExact(cand, c, Precision::F64);
                 return std::isfinite(m) ? m : 1e30;
             };
-            const auto opts = lbfgs::Options::forF64(polishIter, config.lbfgsHistory);
-            optCoeffs = lbfgs::L_bfgs(lbfgsFunc, coeffs, opts).first;
+
+            optCoeffs = runConstantOptimizer(
+                polishOpt, optFunc, coeffs, polishIter,
+                config.lbfgsHistory, Precision::F64);
+
             if (checkFinite(optCoeffs, coeffs.size())) {
                 optMse = calculateMSEExact(cand, optCoeffs, Precision::F64);
             }
@@ -2133,9 +2367,9 @@ void SymbolicRegression::pruneConstants(Individual& ind) {
         return bestMse;
     };
 
-    // Baseline exato em FP64
+    // Baseline exato em FP64 com polimento final via BFGS Denso
     ind.simplify();
-    ind.cost = evalMSE_F64(ind, ind.getConstants());
+    ind.cost = polishF64(ind);
     ind.fitness = computeFitnessBIC(ind.cost, ind.nleafs);
     ind.costValid = true;
     ind.dirty = false;
@@ -2199,6 +2433,8 @@ Individual SymbolicRegression::run() {
 
     stats_ = SRStats{};
     g_lastLbfgsBreakdown = LbfgsDetailedBreakdown{};
+    globalHallOfFame_.clear();
+    hasGlobalBest_ = false;
     const auto tRunStart = SteadyClock::now();
 
     if (config.verbose && config.useJIT) {
@@ -2221,6 +2457,12 @@ Individual SymbolicRegression::run() {
 
     double bestFitnessEver = -std::numeric_limits<double>::infinity();
     int stagnantGens = 0;
+
+    std::vector<double> islandBestFitness(
+        static_cast<std::size_t>(config.numIslands),
+        -std::numeric_limits<double>::infinity());
+    std::vector<int> islandStagnantGens(
+        static_cast<std::size_t>(config.numIslands), 0);
 
     for (int gen = 0; gen < config.maxGenerations; ++gen) {
         ++stats_.generationsRun;
@@ -2254,7 +2496,24 @@ Individual SymbolicRegression::run() {
             stats_.migrateSec += elapsedSec(tMig);
         }
 
-        const Individual& best = bestIndividual();
+        updateGlobalHallOfFame();
+
+        if (config.islandResetPatience > 0 && gen + 1 < config.maxGenerations) {
+            for (std::size_t isl = 0; isl < islands.size(); ++isl) {
+                if (islands[isl].empty()) continue;
+                const double islBest = islands[isl][0].fitness;
+                if (std::isfinite(islBest) && islBest > islandBestFitness[isl] + 1e-4) {
+                    islandBestFitness[isl] = islBest;
+                    islandStagnantGens[isl] = 0;
+                } else if (++islandStagnantGens[isl] >= config.islandResetPatience) {
+                    resetIsland(isl);
+                    islandBestFitness[isl] = -std::numeric_limits<double>::infinity();
+                    islandStagnantGens[isl] = 0;
+                }
+            }
+        }
+
+        const Individual& best = hasGlobalBest_ ? globalBest_ : bestIndividual();
 
         if (config.onGeneration) {
             config.onGeneration(
@@ -2309,7 +2568,7 @@ Individual SymbolicRegression::run() {
         }
     }
 
-    Individual champion = bestIndividual();
+    Individual champion = hasGlobalBest_ ? globalBest_ : bestIndividual();
     pruneConstants(champion);
     stats_.totalSec = elapsedSec(tRunStart);
     return champion;

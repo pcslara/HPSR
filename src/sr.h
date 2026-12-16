@@ -37,6 +37,13 @@ enum class OpType : int {
     TANH = 18
 };
 
+enum class OptimizerType {
+    LBFGS,
+    BFGS,
+    NELDER_MEAD,
+    MIXED_ISLANDS
+};
+
 struct SRConfig {
     int populationSize = 80;            // tamanho da populacao por ilha
     int maxGenerations = 200;
@@ -70,6 +77,14 @@ struct SRConfig {
     int migrationInterval = 10;         // migra a cada N geracoes
     int migrationCount = 2;             // quantos elites migram por ilha
 
+    OptimizerType optimizer = OptimizerType::LBFGS;
+    int bfgsMaxDim = 16; // Acima disso, BFGS Denso faz fallback automatico para L-BFGS
+
+    double insertMutationProb = 0.25;
+
+    bool forbidNestedTranscendentals = true;
+    int islandResetPatience = 50;        // 0 desativa o reset automatico de ilhas
+
     std::function<void(int gen, int maxGen, double bestCost, int nodes, int depth, int nconst, const std::string& expr)> onGeneration = nullptr;
 };
 
@@ -82,6 +97,8 @@ struct SRStats {
     double sortSec = 0.0;
     double crossSec = 0.0;
     double migrateSec = 0.0;
+
+    std::uint64_t islandResets = 0;
 
     // Tempo acumulado entre threads OpenMP (dividir por num_threads para tempo de parede)
     double jitCompileThreadSec = 0.0;
@@ -255,7 +272,25 @@ private:
     std::vector<OpType> allowedBinaryOps_;
     std::vector<OpType> allowedUnaryOps_;
     std::vector<std::string> vars;
+    
+    std::unordered_map<int, Individual> globalHallOfFame_;
+    
+    Individual globalBest_;
+    bool hasGlobalBest_ = false;
 
+    static bool violatesNestedConstraints(const BaseNode* node,
+                                          bool inTrig = false,
+                                          bool inExpLog = false) noexcept;
+
+    BaseNode* randomNodeConstrained(int minDepth,
+                                    int maxDepth,
+                                    int currDepth,
+                                    std::mt19937& rng,
+                                    bool inTrig,
+                                    bool inExpLog) const;
+
+    void updateGlobalHallOfFame();
+    void resetIsland(std::size_t islandIdx);
     bool needsF32Buffers() const noexcept {
         return config.precision == Precision::F32 || config.mixedPrecision;
     }

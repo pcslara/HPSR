@@ -64,6 +64,15 @@ bool isTerminalStdout() {
     return true;
 #endif
 }
+static const char* optimizerName(OptimizerType opt) noexcept {
+    switch (opt) {
+        case OptimizerType::BFGS:          return "BFGS";
+        case OptimizerType::NELDER_MEAD:   return "NM";
+        case OptimizerType::MIXED_ISLANDS: return "MIXED(BFGS/NM/LBFGS)";
+        case OptimizerType::LBFGS:
+        default:                           return "L-BFGS";
+    }
+}
 
 std::string repeatStr(const std::string& s, std::size_t n) {
     std::string out;
@@ -549,7 +558,6 @@ static std::size_t kBoxWidth = 128;
 void printHelp(const Theme& t) {
     std::cout << "\n"
               << t.emerald() << t.bold() << "  HPSR — HIGH PERFORMANCE SYMBOLIC REGRESSION" << t.reset()
-              << t.ocean() << "  //  JIT · SIMD · OpenMP · L-BFGS\n" << t.reset()
               << t.forest() << "  " << repeatStr("━", kBoxWidth) << "\n" << t.reset()
               << t.bold() << t.white() << "\nUSAGE:\n" << t.reset()
               << "  hpsr <dataset.csv> [options]\n"
@@ -590,6 +598,8 @@ void printHelp(const Theme& t) {
               << "  --lbfgs-probe <N>                    Initial probe iterations (default: 12)\n"
               << "  --lbfgs-topk <N>                     Top-K candidates per island receiving full budget (default: 16)\n"
               << "  --lbfgs-skip-factor <f>              Skip factor threshold (default: 1e4)\n"
+              << "  --optimizer <mode>                   Constant optimizer: lbfgs | bfgs | nelder-mead | mixed (default: lbfgs)\n"
+              << "  --bfgs-max-dim <int>                 Max constants for dense BFGS before L-BFGS fallback (default: 16)\n"
               << "  --lbfgs-improve-ratio <f>            Min probe reduction ratio (default: 0.075)\n\n"
               << t.leaf() << t.bold() << "HARDWARE, JIT & PRECISION:\n" << t.reset()
               << "  --jit / --no-jit                     Enable or disable JIT compilation (default: --jit)\n"
@@ -689,6 +699,28 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
             opt.sr.lbfgsSkipFactor = std::max(1.0, std::stod(requireVal(i, a)));
         } else if (a == "--lbfgs-improve-ratio") {
             opt.sr.lbfgsImproveRatio = std::clamp(std::stod(requireVal(i, a)), 0.0, 1.0);
+        } else if (a == "--island-reset-patience") {
+            opt.sr.islandResetPatience = std::max(0, std::stoi(requireVal(i, a)));
+        } else if (a == "--allow-nested-transcendentals") {
+            opt.sr.forbidNestedTranscendentals = false;
+        } else if (a == "--optimizer") {
+            std::string mode = requireVal(i, a);
+            std::transform(mode.begin(), mode.end(), mode.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (mode == "lbfgs" || mode == "l-bfgs") {
+                opt.sr.optimizer = OptimizerType::LBFGS;
+            } else if (mode == "bfgs") {
+                opt.sr.optimizer = OptimizerType::BFGS;
+            } else if (mode == "nelder-mead" || mode == "nelder_mead" || mode == "nm") {
+                opt.sr.optimizer = OptimizerType::NELDER_MEAD;
+            } else if (mode == "mixed" || mode == "heterogeneous" || mode == "mixed-islands") {
+                opt.sr.optimizer = OptimizerType::MIXED_ISLANDS;
+            } else {
+                throw std::runtime_error("Invalid optimizer: " + mode +
+                                         " (use lbfgs, bfgs, nelder-mead, or mixed)");
+            }
+        } else if (a == "--bfgs-max-dim") {
+            opt.sr.bfgsMaxDim = std::max(1, std::stoi(requireVal(i, a)));
         } else if (a == "--jit") {
             opt.sr.useJIT = true;
         } else if (a == "--no-jit") {
@@ -795,7 +827,7 @@ void renderDashboard(const Theme& t,
         << t.normal() << "  Pop: " << t.white() << opt.sr.populationSize << "x" << opt.sr.numIslands << "isl"
         << t.normal() << "  Mig: " << t.white() << opt.sr.migrationCount << "/" << opt.sr.migrationInterval << "g"
         << t.normal() << "  Pars: " << t.white() << fmtFix(opt.sr.parsimonyWeight, 1)
-        << t.normal() << "  L-BFGS: " << t.white() << opt.sr.lbfgsMaxIter << "it" << t.reset() << clrEOL << "\n";
+        << t.normal() << optimizerName(opt.sr.optimizer)<< t.white() << opt.sr.lbfgsMaxIter << "it" << t.reset() << clrEOL << "\n";
 
     out << "  " << t.normal() << "Progress " << makeBar(progFrac, 30, t, st.finished ? t.leaf() : t.emerald()) << " "
         << t.white() << padLeft(fmtFix(progFrac * 100.0, 1) + "%", 6);
@@ -896,7 +928,7 @@ void renderDashboard(const Theme& t,
     double totalW = std::max(st.elapsedTotalSec, 1e-9);
     double lbfgsSub = std::max(s.lbfgsInitScreenSec + s.lbfgsSortPrepSec + s.lbfgsProbeSec + s.lbfgsFullSec + s.lbfgsPostApplySec, 1e-9);
 
-    out << "  " << t.gold() << t.bold() << "▸ LIVE ENGINE & L-BFGS TELEMETRY" << t.reset() << clrEOL << "\n"
+    out << "  " << t.gold() << t.bold() << "▸ LIVE ENGINE & " << optimizerName(opt.sr.optimizer) << " TELEMETRY" << t.reset() << clrEOL << "\n"
         << "  " << t.forest() << repeatStr("─", kBoxWidth) << t.reset() << clrEOL << "\n";
 
     auto barRow = [&](const std::string& label, double val, double denom, const std::string& col, const std::string& extra) {
