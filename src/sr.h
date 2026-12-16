@@ -85,6 +85,10 @@ struct SRConfig {
     bool forbidNestedTranscendentals = true;
     int islandResetPatience = 50;        // 0 desativa o reset automatico de ilhas
 
+    int maxIndividualAge = 35;        // 0 desativa aposentadoria por idade
+    bool ageFitnessTournament = true; // torneio Pareto multiobjetivo (fitness, age)
+
+    
     std::function<void(int gen, int maxGen, double bestCost, int nodes, int depth, int nconst, const std::string& expr)> onGeneration = nullptr;
 };
 
@@ -99,6 +103,7 @@ struct SRStats {
     double migrateSec = 0.0;
 
     std::uint64_t islandResets = 0;
+    std::uint64_t agedOutCount = 0;
 
     // Tempo acumulado entre threads OpenMP (dividir por num_threads para tempo de parede)
     double jitCompileThreadSec = 0.0;
@@ -142,6 +147,7 @@ public:
     int nconstants = 0;
     bool dirty = true;
     bool costValid = false;
+    int age = 0;
 
     Individual() = default;
     explicit Individual(BaseNode* root);
@@ -330,7 +336,7 @@ private:
     std::pair<Individual, Individual> crossover(const Individual& p1,
                                                 const Individual& p2,
                                                 std::mt19937& rng) const;
-    void mutate(Individual& ind, std::mt19937& rng) const;
+    bool mutate(Individual& ind, std::mt19937& rng) const;
     void crossPopulation();
 
     static BaseNode* makeUnaryNode(OpType op, BaseNode* child);

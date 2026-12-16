@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -32,12 +33,7 @@
 namespace {
 
 // ============================================================================
-//  ANSI TrueColor (24-bit) Palette (from attached swatch)
-//  - Forest (#137A56)  : 19, 122, 86
-//  - Emerald (#1EA870) : 30, 168, 112
-//  - Leaf (#4BC37A)    : 75, 195, 122
-//  - Gold (#F7C654)    : 247, 198, 84
-//  - Ocean (#22687E)   : 34, 104, 126
+//  ANSI TrueColor (24-bit) Palette
 // ============================================================================
 struct Theme {
     bool enabled = true;
@@ -64,11 +60,22 @@ bool isTerminalStdout() {
     return true;
 #endif
 }
-static const char* optimizerName(OptimizerType opt) noexcept {
+
+const char* optimizerName(OptimizerType opt) noexcept {
     switch (opt) {
         case OptimizerType::BFGS:          return "BFGS";
         case OptimizerType::NELDER_MEAD:   return "NM";
         case OptimizerType::MIXED_ISLANDS: return "MIXED(BFGS/NM/LBFGS)";
+        case OptimizerType::LBFGS:
+        default:                           return "L-BFGS";
+    }
+}
+
+const char* optimizerShortTag(OptimizerType opt) noexcept {
+    switch (opt) {
+        case OptimizerType::BFGS:          return "BFGS";
+        case OptimizerType::NELDER_MEAD:   return "NM";
+        case OptimizerType::MIXED_ISLANDS: return "Mixed";
         case OptimizerType::LBFGS:
         default:                           return "L-BFGS";
     }
@@ -162,16 +169,47 @@ std::string formatRate(double val) {
     return oss.str();
 }
 
-std::string fmtSci(double v, int prec = 3) {
+std::string fmtSci(double v, int prec = 2) {
     std::ostringstream oss;
     oss << std::scientific << std::setprecision(prec) << v;
     return oss.str();
 }
 
-std::string fmtFix(double v, int prec = 3) {
+std::string fmtFix(double v, int prec = 2) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(prec) << v;
     return oss.str();
+}
+
+std::string fmtCompactFloat(double v) {
+    if (v == 0.0) return "0";
+    if (std::abs(v) >= 1e4 || std::abs(v) < 1e-2) {
+        std::ostringstream oss;
+        oss << std::scientific << std::setprecision(0) << v;
+        return oss.str();
+    }
+    std::ostringstream oss;
+    oss << std::defaultfloat << std::setprecision(3) << v;
+    return oss.str();
+}
+
+std::string joinTokensCompact(const std::vector<std::string>& items, std::size_t maxChars) {
+    if (items.empty()) return "none";
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out += ",";
+        out += items[i];
+    }
+    return truncatePlain(out, maxChars);
+}
+
+std::string defaultHofPathFromCsv(const std::string& csvPath) {
+    std::size_t slash = csvPath.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? csvPath : csvPath.substr(slash + 1);
+    std::size_t dot = base.find_last_of('.');
+    std::string stem = (dot == std::string::npos) ? base : base.substr(0, dot);
+    if (stem.empty()) stem = "hpsr";
+    return stem + "_pareto.csv";
 }
 
 std::string makeBar(double frac, int width, const Theme& t, const std::string& color) {
@@ -239,8 +277,11 @@ struct CandidateResult {
     int runId = 0;
     int genFound = 0;
     int nodes = 0;
+    int leafs = 0;
     int depth = 0;
     int nconstants = 0;
+    double bic = std::numeric_limits<double>::infinity();
+    double pysrScore = 0.0;
     double wallSec = 0.0;
     Metrics train;
     Metrics test;
@@ -492,6 +533,8 @@ SRStats addStats(const SRStats& a, const SRStats& b) {
     s.kernelEvaluations      += b.kernelEvaluations;
     s.lbfgsCalls             += b.lbfgsCalls;
     s.migrations             += b.migrations;
+    s.islandResets           += b.islandResets;
+    s.agedOutCount           += b.agedOutCount;
     s.lbfgsInitScreenSec     += b.lbfgsInitScreenSec;
     s.lbfgsSortPrepSec       += b.lbfgsSortPrepSec;
     s.lbfgsProbeSec          += b.lbfgsProbeSec;
@@ -514,6 +557,7 @@ SRStats addStats(const SRStats& a, const SRStats& b) {
 struct CLIOptions {
     std::string csvPath;
     std::string outputCsvPath;
+    bool autoSaveHof = true;
     double trainRatio = 0.8;
     int targetColIndex = -1;
     std::string targetColName;
@@ -562,23 +606,27 @@ void printHelp(const Theme& t) {
               << t.bold() << t.white() << "\nUSAGE:\n" << t.reset()
               << "  hpsr <dataset.csv> [options]\n"
               << "  hpsr --csv <dataset.csv> [options]\n\n"
-              << t.gold() << t.bold() << "INPUT & DATA:\n" << t.reset()
+              << t.gold() << t.bold() << "INPUT & OUTPUT (PySR-Compatible Pareto Archive):\n" << t.reset()
               << "  --csv <path>                         Input CSV/TSV/whitespace file\n"
               << "  --target <name|index>                Target column (default: last column)\n"
               << "  --delimiter <char>                   Explicit delimiter (default: auto)\n"
               << "  --train-ratio <0..1>                 Train split ratio (default: 0.80; 1.0 = no test split)\n"
               << "  --seed <int>                         Random seed for dataset split (default: 2026)\n"
-              << "  --output-csv, --equation-file <path> Export Hall of Fame to CSV (PySR-style)\n\n"
+              << "  --output-csv, --equation-file <path> Pareto CSV path (default: <dataset>_pareto.csv)\n"
+              << "  --no-save                            Disable automatic Pareto CSV saving\n\n"
               << t.leaf() << t.bold() << "OPERATORS (PySR-Compatible):\n" << t.reset()
               << "  --binary-operators <list>            e.g. \"+,-,*,/,^\" (default: all 5)\n"
               << "  --unary-operators <list>             e.g. \"sin,cos,exp,log,sqrt,square\" (default: all 12)\n"
               << "  --ops <list>                         Set all operators in a single list\n\n"
-              << t.emerald() << t.bold() << "EVOLUTIONARY ENGINE & ISLANDS (SRConfig + PySR aliases):\n" << t.reset()
+              << t.emerald() << t.bold() << "EVOLUTIONARY ENGINE, AGING & ISLANDS:\n" << t.reset()
               << "  --pop, --population-size <N>         Population size per island (default: 80)\n"
               << "  --gens, --niterations <N>            Max generations (default: 200)\n"
-              << "  --islands, --populations <N>         Number of native islands with migration (default: 1)\n"
-              << "  --migration-interval <N>             Migrate elites every N generations (default: 10)\n"
-              << "  --migration-count <N>                Number of elites migrated per island (default: 2)\n"
+              << "  --islands, --populations <N>         Number of islands with Pareto migration (default: 1)\n"
+              << "  --migration-interval <N>             Migrate elites/Pareto every N generations (default: 10)\n"
+              << "  --migration-count <N>                Number of migrants per island (default: 2)\n"
+              << "  --island-reset-patience <N>          Reset stagnant island after N gens (default: 50, 0=off)\n"
+              << "  --max-age <N>                        Retire elites older than N generations (default: 35, 0=off)\n"
+              << "  --age-tournament / --no-age-tournament  Use AFPO (fitness, age) Pareto tournament (default: on)\n"
               << "  --restarts <N>                       Independent full restarts (default: 1)\n"
               << "  --elitism <N>                        Elitism count per island (default: 3)\n"
               << "  --tournament <N>                     Tournament size (default: 3)\n"
@@ -587,20 +635,22 @@ void printHelp(const Theme& t) {
               << "  --max-depth, --maxdepth <N>          Max tree depth (default: 8)\n"
               << "  --mutation-rate <f>                  Mutation rate (default: 0.25)\n"
               << "  --hoist-prob <f>                     Hoist mutation probability (default: 0.25)\n"
+              << "  --insert-prob <f>                    Insert/wrap mutation probability (default: 0.20)\n"
               << "  --subtree-prob <f>                   Subtree mutation probability (default: 0.25)\n"
               << "  --immigrant-rate <f>                 Immigrant fraction per generation (default: 0.10)\n"
+              << "  --allow-nested-transcendentals       Allow nested sin/cos/tanh or exp/log (default: forbidden)\n"
               << "  --parsimony <f>                      BIC complexity penalty weight (default: 2.0)\n"
               << "  --target-cost <f>                    Early-stop target MSE (default: 1e-8)\n"
-              << "  --patience <N>                       Early stop after N gens without BIC gain (default: 0)\n\n"
-              << t.gold() << t.bold() << "L-BFGS OPTIMIZATION:\n" << t.reset()
-              << "  --lbfgs-iter <N>                     Max L-BFGS iterations (default: 50)\n"
-              << "  --lbfgs-history <N>                  L-BFGS history size (default: 10)\n"
+              << "  --patience <N>                       Global early stop after N gens without BIC gain (default: 0)\n\n"
+              << t.gold() << t.bold() << "CONSTANT OPTIMIZATION (L-BFGS / BFGS / NELDER-MEAD / MIXED):\n" << t.reset()
+              << "  --optimizer <mode>                   lbfgs | bfgs | nelder-mead | mixed (default: lbfgs)\n"
+              << "  --lbfgs-iter <N>                     Max optimizer iterations per candidate (default: 50)\n"
+              << "  --lbfgs-history <N>                  L-BFGS curvature history size (default: 10)\n"
               << "  --lbfgs-probe <N>                    Initial probe iterations (default: 12)\n"
               << "  --lbfgs-topk <N>                     Top-K candidates per island receiving full budget (default: 16)\n"
-              << "  --lbfgs-skip-factor <f>              Skip factor threshold (default: 1e4)\n"
-              << "  --optimizer <mode>                   Constant optimizer: lbfgs | bfgs | nelder-mead | mixed (default: lbfgs)\n"
-              << "  --bfgs-max-dim <int>                 Max constants for dense BFGS before L-BFGS fallback (default: 16)\n"
-              << "  --lbfgs-improve-ratio <f>            Min probe reduction ratio (default: 0.075)\n\n"
+              << "  --lbfgs-skip-factor <f>              Skip factor threshold vs island best MSE (default: 1e4)\n"
+              << "  --lbfgs-improve-ratio <f>            Min probe reduction ratio for promotion (default: 0.075)\n"
+              << "  --bfgs-max-dim <int>                 Max constants for dense BFGS before L-BFGS fallback (default: 16)\n\n"
               << t.leaf() << t.bold() << "HARDWARE, JIT & PRECISION:\n" << t.reset()
               << "  --jit / --no-jit                     Enable or disable JIT compilation (default: --jit)\n"
               << "  --precision <f64|f32|mixed>          Evaluation precision (default: f64)\n"
@@ -631,6 +681,9 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
             opt.csvPath = requireVal(i, a);
         } else if (a == "--output-csv" || a == "--equation-file") {
             opt.outputCsvPath = requireVal(i, a);
+            opt.autoSaveHof = true;
+        } else if (a == "--no-save") {
+            opt.autoSaveHof = false;
         } else if (a == "--target") {
             std::string val = requireVal(i, a);
             char* endPtr = nullptr;
@@ -677,6 +730,8 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
             opt.sr.mutationRate = std::clamp(std::stod(requireVal(i, a)), 0.0, 1.0);
         } else if (a == "--hoist-prob") {
             opt.sr.hoistMutationProb = std::clamp(std::stod(requireVal(i, a)), 0.0, 1.0);
+        } else if (a == "--insert-prob") {
+            opt.sr.insertMutationProb = std::clamp(std::stod(requireVal(i, a)), 0.0, 1.0);
         } else if (a == "--subtree-prob") {
             opt.sr.subtreeMutationProb = std::clamp(std::stod(requireVal(i, a)), 0.0, 1.0);
         } else if (a == "--immigrant-rate") {
@@ -701,8 +756,16 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
             opt.sr.lbfgsImproveRatio = std::clamp(std::stod(requireVal(i, a)), 0.0, 1.0);
         } else if (a == "--island-reset-patience") {
             opt.sr.islandResetPatience = std::max(0, std::stoi(requireVal(i, a)));
+        } else if (a == "--max-age") {
+            opt.sr.maxIndividualAge = std::max(0, std::stoi(requireVal(i, a)));
+        } else if (a == "--age-tournament") {
+            opt.sr.ageFitnessTournament = true;
+        } else if (a == "--no-age-tournament") {
+            opt.sr.ageFitnessTournament = false;
         } else if (a == "--allow-nested-transcendentals") {
             opt.sr.forbidNestedTranscendentals = false;
+        } else if (a == "--forbid-nested-transcendentals") {
+            opt.sr.forbidNestedTranscendentals = true;
         } else if (a == "--optimizer") {
             std::string mode = requireVal(i, a);
             std::transform(mode.begin(), mode.end(), mode.begin(),
@@ -764,7 +827,61 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
         opt.unaryOps.clear();
     }
 
+    if (opt.autoSaveHof && opt.outputCsvPath.empty() && !opt.csvPath.empty()) {
+        opt.outputCsvPath = defaultHofPathFromCsv(opt.csvPath);
+    }
+
     return !opt.csvPath.empty();
+}
+
+// ============================================================================
+//  PySR-Compatible Pareto Archive Exporter (Atomic Write)
+// ============================================================================
+std::string escapeCsvField(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (char ch : s) {
+        if (ch == '"') out += "\"\"";
+        else out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+}
+
+void exportParetoCSV(const std::string& path,
+                     const std::vector<CandidateResult>& pareto,
+                     bool hasTest) {
+    if (path.empty()) return;
+    const std::string tmpPath = path + ".tmp";
+    std::ofstream out(tmpPath);
+    if (!out.is_open()) {
+        throw std::runtime_error("Failed to write CSV to: " + path);
+    }
+
+    out << "Complexity,Loss,Score,Equation,BIC,Train_R2,Test_Loss,Test_R2,Depth,Constants,Run,Gen,Time_s\n";
+    for (const auto& c : pareto) {
+        out << c.nodes << ","
+            << std::scientific << std::setprecision(10) << c.train.mse << ","
+            << std::fixed << std::setprecision(6) << c.pysrScore << ","
+            << escapeCsvField(c.expr) << ","
+            << std::fixed << std::setprecision(4) << c.bic << ","
+            << std::fixed << std::setprecision(6) << c.train.r2 << ",";
+        if (hasTest && std::isfinite(c.test.mse)) {
+            out << std::scientific << std::setprecision(10) << c.test.mse << ","
+                << std::fixed << std::setprecision(6) << c.test.r2 << ",";
+        } else {
+            out << ",,";
+        }
+        out << c.depth << ","
+            << c.nconstants << ","
+            << c.runId << ","
+            << c.genFound << ","
+            << std::fixed << std::setprecision(3) << c.wallSec << "\n";
+    }
+    out.flush();
+    out.close();
+    std::rename(tmpPath.c_str(), path.c_str());
 }
 
 // ============================================================================
@@ -800,7 +917,7 @@ void renderDashboard(const Theme& t,
         out << "\033[H";
     }
 
-    // 1. Compact Header
+    // 1. Compact Header Banner
     std::string prec = opt.sr.mixedPrecision ? "MIXED(F32->F64)"
                      : (opt.sr.precision == Precision::F32 ? "FP32" : "FP64");
     std::string backend = (opt.sr.useJIT ? "JIT+SIMD" : "AST") + std::string(opt.sr.enableFMA ? "+FMA" : "");
@@ -814,20 +931,59 @@ void renderDashboard(const Theme& t,
         << t.ocean() << backend << " · " << prec << " · " << activeThreads << "T" << t.reset() << clrEOL << "\n"
         << "  " << t.forest() << repeatStr("━", kBoxWidth) << t.reset() << clrEOL << "\n";
 
-    // 2. Progress & Telemetry Strip
+    // 2. Compact Parameter Strip (All Key Parameters in 3 Fixed-Width Lines)
+    int splitTrainPct = static_cast<int>(std::round(opt.trainRatio * 100.0));
+    std::string splitTag = hasTest
+        ? (std::to_string(splitTrainPct) + "/" + std::to_string(100 - splitTrainPct))
+        : "100/0";
+    std::string dsShort = ds.path.size() > 16 ? "..." + ds.path.substr(ds.path.size() - 13) : ds.path;
+
+    std::ostringstream pLine1;
+    pLine1 << "Data: " << dsShort
+           << " (" << ds.totalRows << "x" << ds.vars.size() << ", " << splitTag << ", seed=" << opt.seed << ")"
+           << " │ Pop: " << opt.sr.populationSize << "x" << opt.sr.numIslands << "isl"
+           << " │ Gens: " << (opt.restarts > 1 ? (std::to_string(opt.restarts) + "x") : "") << opt.sr.maxGenerations
+           << " (pat=" << (opt.sr.earlyStopPatience > 0 ? std::to_string(opt.sr.earlyStopPatience) : "off") << ")"
+           << " │ Mig: " << opt.sr.migrationCount << "/" << opt.sr.migrationInterval << "g"
+           << " │ Rst: " << (opt.sr.islandResetPatience > 0 ? (std::to_string(opt.sr.islandResetPatience) + "g") : "off")
+           << " │ Age: " << (opt.sr.maxIndividualAge > 0 ? (std::to_string(opt.sr.maxIndividualAge) + "g") : "off")
+           << (opt.sr.ageFitnessTournament ? "(AFPO)" : "(Std)");
+    out << "  " << t.normal() << truncatePlain(pLine1.str(), kBoxWidth) << t.reset() << clrEOL << "\n";
+
+    std::ostringstream pLine2;
+    pLine2 << "Opt: " << optimizerName(opt.sr.optimizer) << " " << opt.sr.lbfgsMaxIter << "it"
+           << " (probe=" << opt.sr.lbfgsProbeIter << "@" << fmtCompactFloat(opt.sr.lbfgsImproveRatio * 100.0) << "%"
+           << ", topK=" << opt.sr.lbfgsTopK;
+    if (opt.sr.optimizer == OptimizerType::LBFGS || opt.sr.optimizer == OptimizerType::MIXED_ISLANDS) {
+        pLine2 << ", hist=" << opt.sr.lbfgsHistory;
+    }
+    if (opt.sr.optimizer == OptimizerType::BFGS || opt.sr.optimizer == OptimizerType::MIXED_ISLANDS) {
+        pLine2 << ", bfgsD<=" << opt.sr.bfgsMaxDim;
+    }
+    pLine2 << ", skip=" << fmtCompactFloat(opt.sr.lbfgsSkipFactor) << ")"
+           << " │ Pars: " << fmtFix(opt.sr.parsimonyWeight, 1)
+           << " │ Target: " << fmtCompactFloat(opt.sr.targetCost);
+    out << "  " << t.ocean() << truncatePlain(pLine2.str(), kBoxWidth) << t.reset() << clrEOL << "\n";
+
+    std::string opsStr = "[" + joinTokensCompact(opt.binaryOps, 24) + "] + [" + joinTokensCompact(opt.unaryOps, 34) + "]";
+    std::ostringstream pLine3;
+    pLine3 << "Tree: D=" << opt.sr.minInitDepth << ".." << opt.sr.maxInitDepth << "/" << opt.sr.maxTreeDepth
+           << " (elit=" << opt.sr.elitismCount << ", tourn=" << opt.sr.tournamentSize << ")"
+           << " │ Mut: " << fmtFix(opt.sr.mutationRate, 2)
+           << " (h=" << fmtFix(opt.sr.hoistMutationProb, 2)
+           << ", i=" << fmtFix(opt.sr.insertMutationProb, 2)
+           << ", s=" << fmtFix(opt.sr.subtreeMutationProb, 2)
+           << ", imm=" << fmtFix(opt.sr.immigrantRate, 2) << ")"
+           << " │ NestedTrig: " << (opt.sr.forbidNestedTranscendentals ? "off" : "on")
+           << " │ Ops: " << opsStr;
+    out << "  " << t.dim() << truncatePlain(pLine3.str(), kBoxWidth) << t.reset() << clrEOL << "\n";
+
+    // 3. Progress Bar Strip
     int totalGensPlanned = std::max(1, st.totalRuns * st.maxGen);
     int totalGensDone = (st.currentRun - 1) * st.maxGen + st.currentGen;
     double progFrac = st.finished ? 1.0 : std::clamp(static_cast<double>(totalGensDone) / totalGensPlanned, 0.0, 1.0);
     double gensPerSec = (st.elapsedTotalSec > 1e-6) ? (static_cast<double>(totalGensDone) / st.elapsedTotalSec) : 0.0;
     double etaSec = (gensPerSec > 1e-6 && !st.finished) ? ((totalGensPlanned - totalGensDone) / gensPerSec) : 0.0;
-
-    std::string dsShort = ds.path.size() > 20 ? "..." + ds.path.substr(ds.path.size() - 17) : ds.path;
-    out << "  " << t.normal() << "Dataset: " << t.white() << padRight(dsShort, 21)
-        << t.normal() << "Shape: " << t.white() << ds.totalRows << "x" << ds.vars.size()
-        << t.normal() << "  Pop: " << t.white() << opt.sr.populationSize << "x" << opt.sr.numIslands << "isl"
-        << t.normal() << "  Mig: " << t.white() << opt.sr.migrationCount << "/" << opt.sr.migrationInterval << "g"
-        << t.normal() << "  Pars: " << t.white() << fmtFix(opt.sr.parsimonyWeight, 1)
-        << t.normal() << optimizerName(opt.sr.optimizer)<< t.white() << opt.sr.lbfgsMaxIter << "it" << t.reset() << clrEOL << "\n";
 
     out << "  " << t.normal() << "Progress " << makeBar(progFrac, 30, t, st.finished ? t.leaf() : t.emerald()) << " "
         << t.white() << padLeft(fmtFix(progFrac * 100.0, 1) + "%", 6);
@@ -836,9 +992,16 @@ void renderDashboard(const Theme& t,
     }
     out << t.normal() << " │ Gen " << t.white() << padLeft(std::to_string(st.currentGen), 3) << "/" << st.maxGen
         << t.normal() << " │ " << t.gold() << fmtFix(st.elapsedTotalSec, 1) << "s"
-        << t.normal() << " (ETA " << fmtFix(etaSec, 1) << "s)" << t.reset() << clrEOL << "\n";
+        << t.normal() << " (ETA " << fmtFix(etaSec, 1) << "s)";
+    if (!opt.outputCsvPath.empty()) {
+        std::string hofShort = opt.outputCsvPath.size() > 24
+            ? "..." + opt.outputCsvPath.substr(opt.outputCsvPath.size() - 21)
+            : opt.outputCsvPath;
+        out << t.normal() << " │ Pareto: " << t.leaf() << hofShort;
+    }
+    out << t.reset() << clrEOL << "\n";
 
-    // 3. Best Expression Box (Live)
+    // 4. Best Expression Box (Live)
     const std::string champTitle = st.finished ? " * FINAL BEST EXPRESSION " : " * LIVE BEST EXPRESSION ";
     out << "  " << t.gold() << "╔═[" << t.bold() << t.white() << champTitle << t.reset()
         << t.gold() << "]" << repeatStr("═", innerW - 3 - champTitle.size()) << "╗" << t.reset() << clrEOL << "\n";
@@ -883,7 +1046,6 @@ void renderDashboard(const Theme& t,
         boxLine(t.dim() + "Initializing islands & compiling JIT kernels..." + t.reset());
     }
 
-    // Sparkline inside champion box footer
     std::string sparkLine =
         t.normal() + "log10(MSE) Trend: " + makeSparkline(st.logMseHistory, 56, t) +
         t.normal() + "  (" + t.emerald() + fmtFix(gensPerSec, 2) + " gen/s" + t.normal() + ")" + t.reset();
@@ -891,18 +1053,19 @@ void renderDashboard(const Theme& t,
 
     out << "  " << t.gold() << "╚" << repeatStr("═", innerW) << "╝" << t.reset() << clrEOL << "\n";
 
-    // 4. Live Hall of Fame (Pareto Front — no Gen column)
-    out << "  " << t.gold() << t.bold() << "▸ LIVE PARETO FRONT (HALL OF FAME BY COMPLEXITY)" << t.reset() << clrEOL << "\n"
+    // 5. Live Pareto Front
+    out << "  " << t.gold() << t.bold() << "▸ LIVE PARETO FRONT (NON-DOMINATED ARCHIVE)" << t.reset() << clrEOL << "\n"
         << "  " << t.forest() << repeatStr("─", kBoxWidth) << t.reset() << clrEOL << "\n";
 
     std::string hofHdr =
         "  " + padLeft("Nodes", 5) + " │ " +
+        padLeft("Score", 7) + " │ " +
         padLeft("Train MSE", 10) + " │ " + padLeft("Train R2", 8);
     if (hasTest) hofHdr += " │ " + padLeft("Test R2", 8);
     hofHdr += " │ Expression";
     out << t.bold() << t.white() << hofHdr << t.reset() << clrEOL << "\n";
 
-    const std::size_t fixedCols = hasTest ? 42 : 31;
+    const std::size_t fixedCols = hasTest ? 52 : 41;
     const std::size_t exprWidth = (kBoxWidth > fixedCols) ? (kBoxWidth - fixedCols) : 40;
 
     std::size_t maxHofRows = st.finished ? st.pareto.size() : std::min<std::size_t>(st.pareto.size(), 8);
@@ -912,7 +1075,9 @@ void renderDashboard(const Theme& t,
     } else {
         for (std::size_t i = startHof; i < st.pareto.size(); ++i) {
             const auto& c = st.pareto[i];
+            std::string scoreStr = (i == 0) ? "  0.000" : fmtFix(c.pysrScore, 3);
             out << "  " << t.gold() << padLeft(std::to_string(c.nodes), 5) << t.reset()
+                << " │ " << t.emerald() << padLeft(scoreStr, 7) << t.reset()
                 << " │ " << t.white() << padLeft(fmtSci(c.train.mse, 2), 10)
                 << " │ " << t.leaf() << padLeft(fmtFix(c.train.r2, 5), 8) << t.reset();
             if (hasTest) {
@@ -923,64 +1088,55 @@ void renderDashboard(const Theme& t,
         }
     }
 
-    // 5. Live Profiling & L-BFGS Internal Breakdown
+    // 6. Live Profiling & Optimizer Internal Breakdown
     const SRStats& s = st.liveStats;
+    const std::string optTag = optimizerShortTag(opt.sr.optimizer);
     double totalW = std::max(st.elapsedTotalSec, 1e-9);
-    double lbfgsSub = std::max(s.lbfgsInitScreenSec + s.lbfgsSortPrepSec + s.lbfgsProbeSec + s.lbfgsFullSec + s.lbfgsPostApplySec, 1e-9);
+    double optSub = std::max(
+        s.lbfgsInitScreenSec + s.lbfgsSortPrepSec + s.lbfgsProbeSec + s.lbfgsFullSec + s.lbfgsPostApplySec,
+        1e-9);
 
     out << "  " << t.gold() << t.bold() << "▸ LIVE ENGINE & " << optimizerName(opt.sr.optimizer) << " TELEMETRY" << t.reset() << clrEOL << "\n"
         << "  " << t.forest() << repeatStr("─", kBoxWidth) << t.reset() << clrEOL << "\n";
 
+    const std::size_t extraMaxW = (kBoxWidth > 49) ? (kBoxWidth - 49) : 30;
     auto barRow = [&](const std::string& label, double val, double denom, const std::string& col, const std::string& extra) {
         double pct = (val / denom) * 100.0;
-        out << "  " << t.white() << padRight(label, 15) << t.reset()
+        out << "  " << t.white() << padRight(label, 14) << t.reset()
             << makeBar(val / denom, 22, t, col) << " "
             << t.white() << padLeft(fmtFix(val, 2) + "s", 7)
             << t.normal() << " (" << padLeft(fmtFix(pct, 1), 5) << "%) "
-            << t.dim() << extra << t.reset() << clrEOL << "\n";
+            << t.dim() << truncatePlain(extra, extraMaxW) << t.reset() << clrEOL << "\n";
     };
 
-    barRow("L-BFGS Full",   s.lbfgsFullSec,       lbfgsSub, t.gold(),
+    barRow(optTag + " Full",   s.lbfgsFullSec,       optSub, t.gold(),
            formatIntWithCommas(s.lbfgsFullRuns) + " runs (" + formatIntWithCommas(s.lbfgsTopKDirectFull) + " topK)");
-    barRow("L-BFGS Probe",  s.lbfgsProbeSec,      lbfgsSub, t.ocean(),
+    barRow(optTag + " Probe",  s.lbfgsProbeSec,      optSub, t.ocean(),
            formatIntWithCommas(s.lbfgsProbeRuns) + " runs (" + formatIntWithCommas(s.lbfgsProbePromoted) + " prom / " + formatIntWithCommas(s.lbfgsProbeRejected) + " rej)");
-    barRow("L-BFGS Screen", s.lbfgsInitScreenSec, lbfgsSub, t.emerald(),
+    barRow(optTag + " Screen", s.lbfgsInitScreenSec, optSub, t.emerald(),
            formatIntWithCommas(s.lbfgsEnteredCandidates) + " entered | skipNoC=" + formatIntWithCommas(s.lbfgsSkippedNoConst) + " skipFac=" + formatIntWithCommas(s.lbfgsSkippedBadFactor));
-    barRow("Fitness/Eval",  st.timing.evalWallSec, totalW,  t.leaf(),
-           "Simp " + fmtFix(st.timing.simpWallSec, 2) + "s | Cross " + fmtFix(st.timing.crossWallSec, 2) + "s | Mig " + fmtFix(s.migrateSec, 2) + "s (" + std::to_string(s.migrations) + ")");
+    barRow("Fitness/Eval",     st.timing.evalWallSec, totalW, t.leaf(),
+           "Simp " + fmtFix(st.timing.simpWallSec, 2) + "s | Cross " + fmtFix(st.timing.crossWallSec, 2) + "s | Mig " + std::to_string(s.migrations) + " | Rst " + std::to_string(s.islandResets) + " | Aged " + formatIntWithCommas(s.agedOutCount));
 
     double evalRate = static_cast<double>(s.kernelEvaluations) / totalW;
     double jitWallEst = s.jitCompileThreadSec / std::max(1, activeThreads);
     double kernWallEst = s.kernelEvalThreadSec / std::max(1, activeThreads);
 
+    std::ostringstream footerStats;
+    footerStats << "JIT Compiles: " << formatIntWithCommas(s.jitCompilations)
+                << " (~" << fmtFix(jitWallEst, 2) << "s)"
+                << " │ Opt Calls (" << optTag << "): " << formatIntWithCommas(s.lbfgsCalls)
+                << " │ Kernel Evals: " << formatIntWithCommas(s.kernelEvaluations)
+                << " (" << formatRate(evalRate) << ", ~" << fmtFix(kernWallEst, 2) << "s)";
+
     out << "  " << t.forest() << repeatStr("─", kBoxWidth) << t.reset() << clrEOL << "\n"
-        << "  " << t.normal() << "JIT Compiles: " << t.ocean() << formatIntWithCommas(s.jitCompilations)
-        << t.normal() << " (~" << fmtFix(jitWallEst, 2) << "s)"
-        << t.normal() << " │ L-BFGS Calls: " << t.gold() << formatIntWithCommas(s.lbfgsCalls)
-        << t.normal() << " │ Kernel Evals: " << t.leaf() << formatIntWithCommas(s.kernelEvaluations)
-        << t.normal() << " (" << t.leaf() << formatRate(evalRate) << t.normal() << ", ~" << fmtFix(kernWallEst, 2) << "s)"
+        << "  " << t.normal() << truncatePlain(footerStats.str(), kBoxWidth)
         << t.reset() << clrEOL << "\n";
 
     if (useFullScreen) {
         out << "\033[J";
     }
     std::cout << out.str() << std::flush;
-}
-
-void exportHallOfFameCSV(const std::string& path, const std::vector<CandidateResult>& hof) {
-    std::ofstream out(path);
-    if (!out.is_open()) {
-        throw std::runtime_error("Failed to write CSV to: " + path);
-    }
-    out << "complexity,loss,train_r2,test_loss,test_r2,equation\n";
-    for (const auto& c : hof) {
-        out << c.nodes << ","
-            << std::scientific << std::setprecision(8) << c.train.mse << ","
-            << std::fixed << std::setprecision(6) << c.train.r2 << ","
-            << std::scientific << std::setprecision(8) << c.test.mse << ","
-            << std::fixed << std::setprecision(6) << c.test.r2 << ","
-            << "\"" << c.expr << "\"\n";
-    }
 }
 
 } // namespace
@@ -1011,6 +1167,8 @@ int main(int argc, char** argv) {
         Dataset ds = loadCSV(opt.csvPath, opt.trainRatio, opt.targetColIndex,
                              opt.targetColName, opt.delimiter, opt.seed);
         const bool hasTest = !ds.X_test.empty();
+        const double nTrainD = static_cast<double>(ds.X_train.size());
+        const double logNTrain = std::log(std::max(nTrainD, 2.0));
 
         std::vector<std::string> allOps = opt.binaryOps;
         allOps.insert(allOps.end(), opt.unaryOps.begin(), opt.unaryOps.end());
@@ -1032,7 +1190,16 @@ int main(int argc, char** argv) {
             double bestMseSoFar = std::numeric_limits<double>::infinity();
             for (const auto& [nodes, cand] : bestByNodes) {
                 if (cand.train.mse < bestMseSoFar) {
-                    live.pareto.push_back(cand);
+                    CandidateResult item = cand;
+                    if (live.pareto.empty()) {
+                        item.pysrScore = 0.0;
+                    } else {
+                        const double prevLoss = std::max(live.pareto.back().train.mse, 1e-30);
+                        const double currLoss = std::max(item.train.mse, 1e-30);
+                        const int dNodes = std::max(1, item.nodes - live.pareto.back().nodes);
+                        item.pysrScore = -std::log(currLoss / prevLoss) / static_cast<double>(dNodes);
+                    }
+                    live.pareto.push_back(std::move(item));
                     bestMseSoFar = cand.train.mse;
                 }
             }
@@ -1041,13 +1208,13 @@ int main(int argc, char** argv) {
         auto recordCandidate = [&](int runId, int genFound, double bestCost,
                                    int nodes, int depth, int nconst,
                                    double wallSec, const std::string& expr,
-                                   const BaseNode* astNode) {
+                                   const BaseNode* astNode) -> bool {
             auto it = bestByNodes.find(nodes);
             const bool improvesNodeBucket =
                 (it == bestByNodes.end()) ||
                 (bestCost < it->second.train.mse) ||
                 (hasTest && !std::isfinite(it->second.test.mse) && astNode != nullptr);
-            if (!improvesNodeBucket) return;
+            if (!improvesNodeBucket) return false;
 
             CandidateResult cand;
             cand.runId = runId;
@@ -1069,6 +1236,13 @@ int main(int argc, char** argv) {
                 }
             }
 
+            if (std::isfinite(cand.train.mse)) {
+                const double mseSafe = std::max(cand.train.mse, 1e-16);
+                const double approxLeafs = std::max(1.0, static_cast<double>((nodes + 1) / 2));
+                cand.bic = nTrainD * std::log(mseSafe)
+                         + opt.sr.parsimonyWeight * approxLeafs * logNTrain;
+            }
+
             bestByNodes[nodes] = cand;
 
             auto scoreOf = [&](const CandidateResult& c) {
@@ -1079,6 +1253,7 @@ int main(int argc, char** argv) {
                 live.hasGlobalBest = true;
             }
             rebuildPareto();
+            return true;
         };
 
         for (int run = 1; run <= opt.restarts; ++run) {
@@ -1107,8 +1282,13 @@ int main(int argc, char** argv) {
                 }
 
                 const BaseNode* curAst = srPtr ? srPtr->bestIndividual().ast : nullptr;
-                recordCandidate(run, gen, bestCost, nodes, depth, nconst,
-                                totalElapsed, expr, curAst);
+                const bool paretoUpdated = recordCandidate(
+                    run, gen, bestCost, nodes, depth, nconst,
+                    totalElapsed, expr, curAst);
+
+                if (paretoUpdated && !opt.outputCsvPath.empty()) {
+                    exportParetoCSV(opt.outputCsvPath, live.pareto, hasTest);
+                }
 
                 if (srPtr) {
                     const SRStats& cur = srPtr->stats();
@@ -1148,23 +1328,27 @@ int main(int argc, char** argv) {
             live.elapsedTotalSec = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - tGlobalStart).count();
 
-           std::string finalExpr = bestInd.ast ? bestInd.ast->getString() : "<null>";
+            std::string finalExpr = bestInd.ast ? bestInd.ast->getString() : "<null>";
             recordCandidate(run, sr.stats().generationsRun, bestInd.cost,
                             bestInd.nnodes, bestInd.depth, bestInd.nconstants,
                             live.elapsedTotalSec, finalExpr, bestInd.ast);
 
-            // Garante que o campeao podado retornado por sr.run() prevaleca sobre
-            // snapshots nao-podados com MSE praticamente identico
             CandidateResult prunedCand;
             prunedCand.runId = run;
             prunedCand.genFound = sr.stats().generationsRun;
             prunedCand.nodes = bestInd.nnodes;
+            prunedCand.leafs = bestInd.nleafs;
             prunedCand.depth = bestInd.depth;
             prunedCand.nconstants = bestInd.nconstants;
             prunedCand.wallSec = live.elapsedTotalSec;
             prunedCand.expr = finalExpr;
             prunedCand.train = evaluateMetrics(bestInd.ast, ds.X_train, ds.y_train);
             if (hasTest) prunedCand.test = evaluateMetrics(bestInd.ast, ds.X_test, ds.y_test);
+            if (std::isfinite(prunedCand.train.mse)) {
+                const double mseSafe = std::max(prunedCand.train.mse, 1e-16);
+                prunedCand.bic = nTrainD * std::log(mseSafe)
+                               + opt.sr.parsimonyWeight * static_cast<double>(bestInd.nleafs) * logNTrain;
+            }
 
             auto scoreOf = [&](const CandidateResult& c) {
                 return (hasTest && std::isfinite(c.test.mse)) ? c.test.mse : c.train.mse;
@@ -1185,19 +1369,19 @@ int main(int argc, char** argv) {
         live.elapsedTotalSec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - tGlobalStart).count();
 
+        if (!opt.outputCsvPath.empty()) {
+            exportParetoCSV(opt.outputCsvPath, live.pareto, hasTest);
+        }
+
         if (opt.quiet) {
             if (live.hasGlobalBest) std::cout << live.globalBest.expr << "\n";
         } else {
             renderDashboard(t, ds, opt, activeThreads, hasTest, live, useFullScreen);
-            std::cout << "\n";
-        }
-
-        if (!opt.outputCsvPath.empty()) {
-            exportHallOfFameCSV(opt.outputCsvPath, live.pareto);
-            if (!opt.quiet) {
-                std::cout << "  " << t.emerald() << "Saved Hall of Fame CSV to: "
-                          << t.white() << opt.outputCsvPath << t.reset() << "\n\n";
+            if (!opt.outputCsvPath.empty()) {
+                std::cout << "  " << t.emerald() << "Saved Pareto Archive to: "
+                          << t.white() << opt.outputCsvPath << t.reset() << "\n";
             }
+            std::cout << "\n";
         }
 
         return 0;
