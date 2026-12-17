@@ -45,14 +45,14 @@ enum class OptimizerType {
 };
 
 struct SRConfig {
-    int populationSize = 80;            // tamanho da populacao por ilha
-    int maxGenerations = 200;
+    int populationSize = 120;            // tamanho da populacao por ilha
+    int maxGenerations = 250;
     int elitismCount = 3;
     int tournamentSize = 3;
     int minInitDepth = 1;
     int maxInitDepth = 4;
     int maxTreeDepth = 8;
-    int lbfgsMaxIter = 50;
+    int lbfgsMaxIter = 40;
     int lbfgsHistory = 10;
     int earlyStopPatience = 0;          // 0 = desabilitado; >0 = para apos N geracoes sem melhora no BIC
     double mutationRate = 0.25;
@@ -71,21 +71,21 @@ struct SRConfig {
     int lbfgsProbeIter = 12;            // iteracoes iniciais de sonda antes de liberar o teto
     int lbfgsTopK = 16;                 // top-K por MSE inicial que recebem teto completo
     double lbfgsSkipFactor = 1e4;       // pula L-BFGS se initialMSE > bestCost * lbfgsSkipFactor
-    double lbfgsImproveRatio = 0.075;   // exige >=7.5% de reducao na sonda para continuar ate lbfgsMaxIter
+    double lbfgsImproveRatio = 0.25;    // exige >=7.5% de reducao na sonda para continuar ate lbfgsMaxIter
 
-    int numIslands = 1;                 // numero de subpopulacoes independentes
+    int numIslands     = 9;                 // numero de subpopulacoes independentes
     int migrationInterval = 10;         // migra a cada N geracoes
-    int migrationCount = 2;             // quantos elites migram por ilha
+    int migrationCount = 3;             // quantos elites migram por ilha
 
-    OptimizerType optimizer = OptimizerType::LBFGS;
+    OptimizerType optimizer = OptimizerType::MIXED_ISLANDS;
     int bfgsMaxDim = 16; // Acima disso, BFGS Denso faz fallback automatico para L-BFGS
 
     double insertMutationProb = 0.25;
 
     bool forbidNestedTranscendentals = true;
-    int islandResetPatience = 50;        // 0 desativa o reset automatico de ilhas
+    int islandResetPatience = 45;        // 0 desativa o reset automatico de ilhas
 
-    int maxIndividualAge = 35;        // 0 desativa aposentadoria por idade
+    int maxIndividualAge = 30;        // 0 desativa aposentadoria por idade
     bool ageFitnessTournament = true; // torneio Pareto multiobjetivo (fitness, age)
 
     
