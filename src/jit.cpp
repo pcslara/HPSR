@@ -33,13 +33,19 @@ constexpr EncodingTraits traitsFor(Precision p) noexcept {
     return {8, 0xC0, 3, 1, 0xF2, 1, 0x19};
 }
 
-// Constantes estaticas alinhadas para operadores de hardware (neg, abs, inv)
-alignas(64) constexpr double   kOneF64      = 1.0;
-alignas(64) constexpr float    kOneF32      = 1.0f;
-alignas(64) constexpr uint64_t kAbsMaskF64  = 0x7FFFFFFFFFFFFFFFULL;
-alignas(64) constexpr uint32_t kAbsMaskF32  = 0x7FFFFFFFU;
-alignas(64) constexpr uint64_t kSignMaskF64 = 0x8000000000000000ULL;
-alignas(64) constexpr uint32_t kSignMaskF32 = 0x80000000U;
+// Constantes estaticas alinhadas para operadores de hardware e AD reverso
+alignas(64) constexpr double   kOneF64           = 1.0;
+alignas(64) constexpr float    kOneF32           = 1.0f;
+alignas(64) constexpr double   kHalfF64          = 0.5;
+alignas(64) constexpr float    kHalfF32          = 0.5f;
+alignas(64) constexpr double   kThreeF64         = 3.0;
+alignas(64) constexpr float    kThreeF32         = 3.0f;
+alignas(64) constexpr double   kTwoOverSqrtPiF64 = 1.12837916709551257389615890312154517;
+alignas(64) constexpr float    kTwoOverSqrtPiF32 = 1.12837916709551257389615890312154517f;
+alignas(64) constexpr uint64_t kAbsMaskF64       = 0x7FFFFFFFFFFFFFFFULL;
+alignas(64) constexpr uint32_t kAbsMaskF32       = 0x7FFFFFFFU;
+alignas(64) constexpr uint64_t kSignMaskF64      = 0x8000000000000000ULL;
+alignas(64) constexpr uint32_t kSignMaskF32      = 0x80000000U;
 
 // =============================================================================
 // Resolucao dinamica da libmvec (glibc) + fallbacks ABI-compativeis
@@ -223,6 +229,16 @@ JIT JIT::compileMSE(BaseNode* ast,
                JITKernel::FUSED_SSE, precision);
 }
 
+JIT JIT::compileMSEGrad(BaseNode* ast,
+                        std::vector<std::string> vars,
+                        SIMDMode requestedMode,
+                        bool enableFMA,
+                        bool debug,
+                        Precision precision) {
+    return JIT(ast, std::move(vars), requestedMode, enableFMA, debug,
+               JITKernel::FUSED_SSE_GRAD, precision);
+}
+
 std::shared_ptr<JITCodeArena> JIT::threadArena() {
     thread_local std::shared_ptr<JITCodeArena> arena = std::make_shared<JITCodeArena>();
     return arena;
@@ -242,6 +258,7 @@ JIT::JIT(JIT&& other) noexcept
       debug_(other.debug_),
       hasMathCalls_(other.hasMathCalls_),
       frameBytes_(other.frameBytes_),
+      numCoeffs_(other.numCoeffs_),
       defaultCoeffsF64_(std::move(other.defaultCoeffsF64_)),
       defaultCoeffsF32_(std::move(other.defaultCoeffsF32_)),
       arena_(std::move(other.arena_)),
@@ -251,6 +268,7 @@ JIT::JIT(JIT&& other) noexcept
     other.code_ = nullptr;
     other.emittedBytes_ = 0;
     other.mappedBytes_ = 0;
+    other.numCoeffs_ = 0;
 }
 
 JIT& JIT::operator=(JIT&& other) noexcept {
@@ -265,6 +283,7 @@ JIT& JIT::operator=(JIT&& other) noexcept {
         debug_ = other.debug_;
         hasMathCalls_ = other.hasMathCalls_;
         frameBytes_ = other.frameBytes_;
+        numCoeffs_ = other.numCoeffs_;
         defaultCoeffsF64_ = std::move(other.defaultCoeffsF64_);
         defaultCoeffsF32_ = std::move(other.defaultCoeffsF32_);
         arena_ = std::move(other.arena_);
@@ -274,6 +293,7 @@ JIT& JIT::operator=(JIT&& other) noexcept {
         other.code_ = nullptr;
         other.emittedBytes_ = 0;
         other.mappedBytes_ = 0;
+        other.numCoeffs_ = 0;
     }
     return *this;
 }
@@ -332,6 +352,100 @@ float JIT::evalMSE(const float* const* X_cols, const float* coeffs, const float*
 
 float JIT::evalMSE(const float* const* X_cols, const float* Y, std::size_t n) const {
     return evalMSE(X_cols, defaultCoeffsF32_.data(), Y, n);
+}
+
+double JIT::evalSSEGrad(const double* const* X_cols, const double* coeffs,
+                        const double* Y, std::size_t n, double* grad_out) const {
+    if (kernel_ != JITKernel::FUSED_SSE_GRAD) throw std::logic_error("JIT: kernel nao compilado em FUSED_SSE_GRAD.");
+    if (precision_ != Precision::F64) throw std::logic_error("JIT: kernel F32 chamado com double.");
+    if (n == 0) {
+        if (grad_out && numCoeffs_ > 0) std::memset(grad_out, 0, numCoeffs_ * sizeof(double));
+        return 0.0;
+    }
+    const double sse = getSSEGradFuncF64()(X_cols, coeffs, Y, n, grad_out);
+    if (grad_out) {
+        for (std::size_t c = 0; c < numCoeffs_; ++c) {
+            grad_out[c] *= 2.0;
+        }
+    }
+    return sse;
+}
+
+double JIT::evalMSEGrad(const double* const* X_cols, const double* coeffs,
+                        const double* Y, std::size_t n, double* grad_out) const {
+    if (kernel_ != JITKernel::FUSED_SSE_GRAD) throw std::logic_error("JIT: kernel nao compilado em FUSED_SSE_GRAD.");
+    if (precision_ != Precision::F64) throw std::logic_error("JIT: kernel F32 chamado com double.");
+    if (n == 0) {
+        if (grad_out && numCoeffs_ > 0) std::memset(grad_out, 0, numCoeffs_ * sizeof(double));
+        return 0.0;
+    }
+    const double sse = getSSEGradFuncF64()(X_cols, coeffs, Y, n, grad_out);
+    if (!std::isfinite(sse)) {
+        if (grad_out && numCoeffs_ > 0) {
+            std::fill(grad_out, grad_out + numCoeffs_, std::numeric_limits<double>::quiet_NaN());
+        }
+        return std::numeric_limits<double>::infinity();
+    }
+    const double invN = 1.0 / static_cast<double>(n);
+    const double twoInvN = 2.0 * invN;
+    if (grad_out) {
+        for (std::size_t c = 0; c < numCoeffs_; ++c) {
+            grad_out[c] *= twoInvN;
+        }
+    }
+    return sse * invN;
+}
+
+double JIT::evalMSEGrad(const double* const* X_cols,
+                        const double* Y, std::size_t n, double* grad_out) const {
+    return evalMSEGrad(X_cols, defaultCoeffsF64_.data(), Y, n, grad_out);
+}
+
+float JIT::evalSSEGrad(const float* const* X_cols, const float* coeffs,
+                       const float* Y, std::size_t n, float* grad_out) const {
+    if (kernel_ != JITKernel::FUSED_SSE_GRAD) throw std::logic_error("JIT: kernel nao compilado em FUSED_SSE_GRAD.");
+    if (precision_ != Precision::F32) throw std::logic_error("JIT: kernel F64 chamado com float.");
+    if (n == 0) {
+        if (grad_out && numCoeffs_ > 0) std::memset(grad_out, 0, numCoeffs_ * sizeof(float));
+        return 0.0f;
+    }
+    const float sse = getSSEGradFuncF32()(X_cols, coeffs, Y, n, grad_out);
+    if (grad_out) {
+        for (std::size_t c = 0; c < numCoeffs_; ++c) {
+            grad_out[c] *= 2.0f;
+        }
+    }
+    return sse;
+}
+
+float JIT::evalMSEGrad(const float* const* X_cols, const float* coeffs,
+                       const float* Y, std::size_t n, float* grad_out) const {
+    if (kernel_ != JITKernel::FUSED_SSE_GRAD) throw std::logic_error("JIT: kernel nao compilado em FUSED_SSE_GRAD.");
+    if (precision_ != Precision::F32) throw std::logic_error("JIT: kernel F64 chamado com float.");
+    if (n == 0) {
+        if (grad_out && numCoeffs_ > 0) std::memset(grad_out, 0, numCoeffs_ * sizeof(float));
+        return 0.0f;
+    }
+    const float sse = getSSEGradFuncF32()(X_cols, coeffs, Y, n, grad_out);
+    if (!std::isfinite(sse)) {
+        if (grad_out && numCoeffs_ > 0) {
+            std::fill(grad_out, grad_out + numCoeffs_, std::numeric_limits<float>::quiet_NaN());
+        }
+        return std::numeric_limits<float>::infinity();
+    }
+    const float invN = 1.0f / static_cast<float>(n);
+    const float twoInvN = 2.0f * invN;
+    if (grad_out) {
+        for (std::size_t c = 0; c < numCoeffs_; ++c) {
+            grad_out[c] *= twoInvN;
+        }
+    }
+    return sse * invN;
+}
+
+float JIT::evalMSEGrad(const float* const* X_cols,
+                       const float* Y, std::size_t n, float* grad_out) const {
+    return evalMSEGrad(X_cols, defaultCoeffsF32_.data(), Y, n, grad_out);
 }
 
 bool JIT::cpuSupportsAVX2FMA() {
@@ -634,6 +748,22 @@ void JIT::emitMovR64MemDisp(int dst, int base, int32_t disp) {
     emitBaseDispModRM(dst, base, disp);
 }
 
+void JIT::emitStoreGprRspDisp32(int reg, int32_t disp) {
+    emit8(static_cast<uint8_t>(0x48 | ((reg >= 8) ? 0x04 : 0)));
+    emit8(0x89);
+    emit8(static_cast<uint8_t>(0x84 | ((reg & 7) << 3)));
+    emit8(0x24);
+    emit32(disp);
+}
+
+void JIT::emitLoadGprRspDisp32(int reg, int32_t disp) {
+    emit8(static_cast<uint8_t>(0x48 | ((reg >= 8) ? 0x04 : 0)));
+    emit8(0x8B);
+    emit8(static_cast<uint8_t>(0x84 | ((reg & 7) << 3)));
+    emit8(0x24);
+    emit32(disp);
+}
+
 void JIT::emitCallReg(int r) {
     if (r >= 8) emit8(0x41);
     emit8(0xFF);
@@ -762,6 +892,24 @@ void JIT::emitLoadVecRspDisp32(int reg, int32_t disp) {
     } else {
         emitVEX3(reg, 0, 4, 0, /*0F*/ 1, /*W=0*/ 0, /*L=1*/ 1, /*pp=0*/ 0);
         emit8(0x10); emit8(modrm); emit8(0x24); emit32(disp);
+    }
+}
+
+void JIT::emitStoreScalarMemDisp(int srcXmm, int baseGpr, int32_t disp) {
+    const EncodingTraits t = traitsFor(precision_);
+    if (useSSE2()) {
+        emit8(t.sseScalarPx);
+        const uint8_t rex = static_cast<uint8_t>(
+            0x40 | ((srcXmm >= 8) ? 4 : 0) | ((baseGpr >= 8) ? 1 : 0));
+        if (rex != 0x40) emit8(rex);
+        emit8(0x0F);
+        emit8(0x11);
+        emitBaseDispModRM(srcXmm, baseGpr, disp);
+    } else {
+        // VEX3 VMOVSD/VMOVSS (valido em AVX2 e AVX-512 para srcXmm < 16, sem escala EVEX disp8)
+        emitVEX3(srcXmm, 0, baseGpr, 0, /*0F*/ 1, 0, 0, t.scalarPP);
+        emit8(0x11);
+        emitBaseDispModRM(srcXmm, baseGpr, disp);
     }
 }
 
@@ -909,6 +1057,9 @@ void JIT::emitBinOp(uint8_t opcode, int dst, int src1, int src2, LaneWidth w) {
 void JIT::emitBitwiseOp(bool isXor, int dst, int src1, int src2, LaneWidth w) {
     const EncodingTraits t = traitsFor(precision_);
     if (useSSE2()) {
+        if (dst == src2 && dst != src1) {
+            throw std::logic_error("JIT SSE2: bitwise dst faz alias com src2 sendo dst != src1.");
+        }
         if (dst != src1) emitMoveReg(dst, src1, w);
         if (!isF32()) emit8(0x66);
         if (dst >= 8 || src2 >= 8) {
@@ -927,6 +1078,55 @@ void JIT::emitBitwiseOp(bool isXor, int dst, int src1, int src2, LaneWidth w) {
         emit8(isXor ? 0x57 : 0x54);
         emit8(static_cast<uint8_t>(0xC0 | ((dst & 7) << 3) | (src2 & 7)));
     }
+}
+
+void JIT::emitMaskGtZero(int dst, int condReg, int valReg, LaneWidth w) {
+    // dst = (condReg > 0.0) ? valReg : 0.0   (usa 0.0 < condReg, imm8 = 1 = LT_OS)
+    const EncodingTraits t = traitsFor(precision_);
+    const bool scalar = (w == LaneWidth::SCALAR);
+    const int zeroReg = allocTemp();
+    emitZeroReg(zeroReg);
+
+    if (useSSE2()) {
+        // CMPSD/CMPSS zeroReg, condReg, 1  -> zeroReg vira mascara all-1s se 0 < condReg
+        emit8(t.sseScalarPx);
+        if (zeroReg >= 8 || condReg >= 8) {
+            emit8(static_cast<uint8_t>(0x40 | ((zeroReg >= 8) ? 4 : 0) | ((condReg >= 8) ? 1 : 0)));
+        }
+        emit8(0x0F); emit8(0xC2);
+        emit8(static_cast<uint8_t>(0xC0 | ((zeroReg & 7) << 3) | (condReg & 7)));
+        emit8(0x01);
+        emitBitwiseOp(/*isXor=*/false, dst, valReg, zeroReg, w);
+    } else if (useEVEX()) {
+        // VCMPPD/PS/SD/SS k1, zeroReg, condReg, 1
+        emitEVEX_RR(1 /*k1*/, zeroReg, condReg, /*0F*/ 1, t.wBit,
+                    scalar ? 0 : 2, scalar ? t.scalarPP : t.vecPP);
+        emit8(0xC2);
+        emit8(static_cast<uint8_t>(0xC0 | (1 << 3) | (condReg & 7)));
+        emit8(0x01);
+
+        // VMOVAPD/VMOVAPS zmm_dst {k1}{z}, zmm_val  (base AVX-512F, LL=2)
+        const uint8_t R  = (~(dst    >> 3)) & 1;
+        const uint8_t Rp = (~(dst    >> 4)) & 1;
+        const uint8_t B  = (~(valReg >> 3)) & 1;
+        const uint8_t X  = (~(valReg >> 4)) & 1;
+        emit8(0x62);
+        emit8(static_cast<uint8_t>((R << 7) | (X << 6) | (B << 5) | (Rp << 4) | 0x01));
+        emit8(static_cast<uint8_t>((t.wBit << 7) | (0x0F << 3) | 0x04 | (t.vecPP & 0x03)));
+        emit8(static_cast<uint8_t>(0x80 /*z=1*/ | (2 << 5) /*LL=2*/ | (1 << 3) /*Vp=1*/ | 1 /*k1*/));
+        emit8(0x28);
+        emit8(static_cast<uint8_t>(0xC0 | ((dst & 7) << 3) | (valReg & 7)));
+    } else {
+        // VCMPPD/PS/SD/SS zeroReg, zeroReg, condReg, 1
+        emitVEX3(zeroReg, 0, condReg, zeroReg, /*0F*/ 1, 0,
+                 scalar ? 0 : 1, scalar ? t.scalarPP : t.vecPP);
+        emit8(0xC2);
+        emit8(static_cast<uint8_t>(0xC0 | ((zeroReg & 7) << 3) | (condReg & 7)));
+        emit8(0x01);
+        emitBitwiseOp(/*isXor=*/false, dst, valReg, zeroReg, w);
+    }
+
+    freeTemp(zeroReg);
 }
 
 void JIT::emitSqrt(int dst, int src, LaneWidth w) {
@@ -979,7 +1179,7 @@ void JIT::emitMathCall(MathFunc fn, int dst, int arg0, int arg1, uint32_t saveMa
     const int32_t slotArg0 = vecSaveBase + maxRegs_ * vb;
     const int32_t slotArg1 = slotArg0 + vb;
 
-    // 1) Salva apenas os temporarios vetoriais realmente vivos (0..2 regs)
+    // 1) Salva apenas os temporarios vetoriais realmente vivos
     for (int r = 0; r < maxRegs_; ++r) {
         if (saveMask & (1u << r)) {
             emitStoreVecRspDisp32(r, vecSaveBase + r * vb);
@@ -1076,6 +1276,11 @@ bool JIT::isOp(const BaseNode* n, const char* sym) {
     return n->getIdentifier() == sym;
 }
 
+bool JIT::isLeafNode(const BaseNode* n) noexcept {
+    return dynamic_cast<const VariableNode*>(n) != nullptr ||
+           dynamic_cast<const ConstantNode*>(n) != nullptr;
+}
+
 JIT::FMAMatch JIT::matchFMA(BaseNode* node) const {
     if (!enableFMA_) return {};
     auto* bin = dynamic_cast<BinaryNode*>(node);
@@ -1131,24 +1336,26 @@ void JIT::analyzeAST(BaseNode* node,
     }
 }
 
-int JIT::computeTempNeed(BaseNode* node) const {
+int JIT::computeTempNeed(BaseNode* node, bool allowFMA) const {
     if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
-        FMAMatch fma = matchFMA(bin);
-        if (fma.matched) {
-            int n[3] = {
-                computeTempNeed(fma.a),
-                computeTempNeed(fma.b),
-                computeTempNeed(fma.c)
-            };
-            std::sort(n, n + 3, std::greater<int>());
-            return std::max({n[0], n[1] + 1, n[2] + 2, 1});
+        if (allowFMA) {
+            FMAMatch fma = matchFMA(bin);
+            if (fma.matched) {
+                int n[3] = {
+                    computeTempNeed(fma.a, true),
+                    computeTempNeed(fma.b, true),
+                    computeTempNeed(fma.c, true)
+                };
+                std::sort(n, n + 3, std::greater<int>());
+                return std::max({n[0], n[1] + 1, n[2] + 2, 1});
+            }
         }
-        const int nl = computeTempNeed(bin->left);
-        const int nr = computeTempNeed(bin->right);
+        const int nl = computeTempNeed(bin->left, allowFMA);
+        const int nr = computeTempNeed(bin->right, allowFMA);
         return (nl == nr) ? (nl + 1) : std::max(nl, nr);
     }
     if (auto* un = dynamic_cast<UnaryNode*>(node)) {
-        const int nc = computeTempNeed(un->child);
+        const int nc = computeTempNeed(un->child, allowFMA);
         if (dynamic_cast<NegNode*>(un) || dynamic_cast<AbsNode*>(un) ||
             dynamic_cast<CubeNode*>(un) || dynamic_cast<InvNode*>(un) ||
             dynamic_cast<ReluNode*>(un)) {
@@ -1170,25 +1377,37 @@ void JIT::planRegisterPinning(const std::unordered_map<int, int>& varCounts,
     pinnedConstsOrdered_.clear();
     pinnedVarsOrdered_.clear();
 
+    const bool hasAcc = (kernel_ == JITKernel::FUSED_SSE || kernel_ == JITKernel::FUSED_SSE_GRAD);
+
     if (hasMathCalls_) {
         // Sem pinning de YMM atravessando chamadas libmvec; acc vai para slot 0 da pilha
-        if (kernel_ == JITKernel::FUSED_SSE) {
+        if (hasAcc) {
             accSlotDisp_ = 0;
         }
         return;
     }
 
+    int tempNeed = computeTempNeed(ast_, true);
+    if (kernel_ == JITKernel::FUSED_SSE_GRAD) {
+        tempNeed = std::max(tempNeed, computeTempNeed(ast_, false));
+    }
+    const int tempReserve = (kernel_ == JITKernel::FUSED_SSE_GRAD)
+                                ? std::max(tempNeed + 2, 4)
+                                : std::max(tempNeed + 1, 3);
+
     int nextPinReg = maxRegs_ - 1;
     int reservedSpecial = 0;
 
-    if (kernel_ == JITKernel::FUSED_SSE) {
-        accReg_ = nextPinReg--;
-        pinnedMask_ |= (1u << accReg_);
-        reservedSpecial = 1;
+    if (hasAcc) {
+        if (kernel_ == JITKernel::FUSED_SSE_GRAD && (tempReserve + 1 > maxRegs_)) {
+            accSlotDisp_ = 0;
+        } else {
+            accReg_ = nextPinReg--;
+            pinnedMask_ |= (1u << accReg_);
+            reservedSpecial = 1;
+        }
     }
 
-    const int tempNeed = computeTempNeed(ast_);
-    const int tempReserve = std::max(tempNeed + 1, 3);
     const int pinBudget = std::max(0, maxRegs_ - reservedSpecial - tempReserve);
 
     int pinned = 0;
@@ -1251,7 +1470,249 @@ void JIT::freeTemp(int r) noexcept {
 }
 
 // =============================================================================
-// Geracao de Codigo (Grupo A Inline + Grupo B libmvec)
+// Analise de Dependencias e Layout do Frame de AD Reverso (FUSED_SSE_GRAD)
+// =============================================================================
+
+bool JIT::analyzeGradNeeds(const BaseNode* node) {
+    if (!node) return false;
+
+    if (dynamic_cast<const ConstantNode*>(node) != nullptr) {
+        needConst_[node] = true;
+        return true;
+    }
+    if (dynamic_cast<const VariableNode*>(node) != nullptr) {
+        needConst_[node] = false;
+        return false;
+    }
+
+    if (auto* bin = dynamic_cast<const BinaryNode*>(node)) {
+        const bool needL = analyzeGradNeeds(bin->left);
+        const bool needR = analyzeGradNeeds(bin->right);
+        const bool need  = needL || needR;
+        needConst_[node] = need;
+
+        if (need) {
+            if (isOp(node, "*")) {
+                if (needL && !isLeafNode(bin->right)) valSlotDisp_.emplace(bin->right, 0);
+                if (needR && !isLeafNode(bin->left))  valSlotDisp_.emplace(bin->left,  0);
+            } else if (isOp(node, "/")) {
+                if (!isLeafNode(bin->right)) valSlotDisp_.emplace(bin->right, 0);
+                if (needR)                   valSlotDisp_.emplace(node,       0);
+            } else if (dynamic_cast<const PowNode*>(bin)) {
+                if (!isLeafNode(bin->left))           valSlotDisp_.emplace(bin->left,  0);
+                if (needL && !isLeafNode(bin->right)) valSlotDisp_.emplace(bin->right, 0);
+                if (needR)                            valSlotDisp_.emplace(node,       0);
+            }
+        }
+        return need;
+    }
+
+    if (auto* un = dynamic_cast<const UnaryNode*>(node)) {
+        const bool need = analyzeGradNeeds(un->child);
+        needConst_[node] = need;
+
+        if (need) {
+            if (dynamic_cast<const ExpNode*>(un)  ||
+                dynamic_cast<const SqrtNode*>(un) ||
+                dynamic_cast<const InvNode*>(un)  ||
+                dynamic_cast<const TanhNode*>(un)) {
+                valSlotDisp_.emplace(node, 0); // derivada usa a saida v
+            } else if (!dynamic_cast<const NegNode*>(un) && !isLeafNode(un->child)) {
+                // square, cube, log, sin, cos, erf, abs, relu usam a entrada u
+                valSlotDisp_.emplace(un->child, 0);
+            }
+        }
+        return need;
+    }
+
+    return false;
+}
+
+int JIT::computeDualDepth(const BaseNode* node) const {
+    if (!node) return 0;
+    auto it = needConst_.find(node);
+    if (it == needConst_.end() || !it->second) return 0;
+
+    if (auto* bin = dynamic_cast<const BinaryNode*>(node)) {
+        const bool needL = needConst_.at(bin->left);
+        const bool needR = needConst_.at(bin->right);
+        const int dL = computeDualDepth(bin->left);
+        const int dR = computeDualDepth(bin->right);
+        if (needL && needR) {
+            return 1 + std::max(dL, dR);
+        }
+        return std::max(dL, dR);
+    }
+    if (auto* un = dynamic_cast<const UnaryNode*>(node)) {
+        return computeDualDepth(un->child);
+    }
+    return 0;
+}
+
+void JIT::layoutGradFrame(int32_t& cursor) {
+    const int32_t vb = vecByteWidth();
+    auto allocVecSlot = [&]() -> int32_t {
+        const int32_t d = cursor;
+        cursor += vb;
+        return d;
+    };
+
+    gradSlotDisp_.resize(numCoeffs_);
+    for (std::size_t c = 0; c < numCoeffs_; ++c) {
+        gradSlotDisp_[c] = allocVecSlot();
+    }
+    for (auto& kv : valSlotDisp_) {
+        kv.second = allocVecSlot();
+    }
+    adjSlotDisp_.resize(static_cast<std::size_t>(maxDualDepth_));
+    for (int d = 0; d < maxDualDepth_; ++d) {
+        adjSlotDisp_[static_cast<std::size_t>(d)] = allocVecSlot();
+    }
+    gradOutPtrDisp_ = cursor;
+    cursor += 8;
+}
+
+// =============================================================================
+// Geracao de Codigo Compartilhada (Operadores Unarios e Binarios)
+// =============================================================================
+
+int JIT::emitUnaryOp(UnaryNode* un, int rChild, LaneWidth w) {
+    // --- Grupo A: Hardware Inline ---
+    if (dynamic_cast<SquareNode*>(un)) {
+        const int dst = isTemp(rChild) ? rChild : allocTemp();
+        emitBinOp(0x59, dst, rChild, rChild, w);
+        return dst;
+    }
+    if (dynamic_cast<CubeNode*>(un)) {
+        const int tmp = allocTemp();
+        emitBinOp(0x59, tmp, rChild, rChild, w); // tmp = x * x
+        emitBinOp(0x59, tmp, tmp, rChild, w);    // tmp = (x * x) * x (dst == src1)
+        freeTemp(rChild);
+        return tmp;
+    }
+    if (dynamic_cast<SqrtNode*>(un)) {
+        const int dst = isTemp(rChild) ? rChild : allocTemp();
+        emitSqrt(dst, rChild, w);
+        return dst;
+    }
+    if (dynamic_cast<NegNode*>(un)) {
+        const int maskReg = allocTemp();
+        const void* maskPtr = isF32() ? static_cast<const void*>(&kSignMaskF32)
+                                      : static_cast<const void*>(&kSignMaskF64);
+        emitLoadStaticConst(maskReg, maskPtr, w);
+        emitBitwiseOp(/*isXor=*/true, maskReg, maskReg, rChild, w);
+        freeTemp(rChild);
+        return maskReg;
+    }
+    if (dynamic_cast<AbsNode*>(un)) {
+        const int maskReg = allocTemp();
+        const void* maskPtr = isF32() ? static_cast<const void*>(&kAbsMaskF32)
+                                      : static_cast<const void*>(&kAbsMaskF64);
+        emitLoadStaticConst(maskReg, maskPtr, w);
+        emitBitwiseOp(/*isXor=*/false, maskReg, maskReg, rChild, w);
+        freeTemp(rChild);
+        return maskReg;
+    }
+    if (dynamic_cast<InvNode*>(un)) {
+        const int oneReg = allocTemp();
+        const void* onePtr = isF32() ? static_cast<const void*>(&kOneF32)
+                                     : static_cast<const void*>(&kOneF64);
+        emitLoadStaticConst(oneReg, onePtr, w);
+        emitBinOp(0x5E, oneReg, oneReg, rChild, w); // oneReg = 1.0 / x (dst == src1)
+        freeTemp(rChild);
+        return oneReg;
+    }
+    if (dynamic_cast<ReluNode*>(un)) {
+        const int zeroReg = allocTemp();
+        emitZeroReg(zeroReg);
+        // vmax(zero, x): mantem x como 2o operando (propaga NaN) com dst == src1
+        emitBinOp(0x5F, zeroReg, zeroReg, rChild, w);
+        freeTemp(rChild);
+        return zeroReg;
+    }
+
+    // --- Grupo B: Transcendentais via libmvec / libm ---
+    MathFunc mf = MathFunc::EXP;
+    if (dynamic_cast<ExpNode*>(un))       mf = MathFunc::EXP;
+    else if (dynamic_cast<LogNode*>(un))  mf = MathFunc::LOG;
+    else if (dynamic_cast<SinNode*>(un))  mf = MathFunc::SIN;
+    else if (dynamic_cast<CosNode*>(un))  mf = MathFunc::COS;
+    else if (dynamic_cast<TanhNode*>(un)) mf = MathFunc::TANH;
+    else if (dynamic_cast<ErfNode*>(un))  mf = MathFunc::ERF;
+    else {
+        throw std::runtime_error("JIT: operador unario nao suportado: " + un->getIdentifier());
+    }
+
+    const int dst = isTemp(rChild) ? rChild : allocTemp();
+    const uint32_t allMask = (maxRegs_ == 32) ? 0xFFFFFFFFu : 0xFFFFu;
+    const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
+    const uint32_t saveMask = liveMask & ~(1u << dst);
+    emitMathCall(mf, dst, rChild, -1, saveMask, w);
+    return dst;
+}
+
+int JIT::emitBinaryOp(BinaryNode* bin, int rl, int rr, LaneWidth w) {
+    if (dynamic_cast<PowNode*>(bin)) {
+        int dst = -1;
+        if (isTemp(rl)) {
+            dst = rl;
+            freeTemp(rr);
+        } else if (isTemp(rr)) {
+            dst = rr;
+        } else {
+            dst = allocTemp();
+        }
+
+        const uint32_t allMask = (maxRegs_ == 32) ? 0xFFFFFFFFu : 0xFFFFu;
+        const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
+        const uint32_t saveMask = liveMask & ~(1u << dst);
+        emitMathCall(MathFunc::POW, dst, rl, rr, saveMask, w);
+        return dst;
+    }
+
+    uint8_t op = 0;
+    bool commutative = false;
+    if (isOp(bin, "+"))       { op = 0x58; commutative = true; }
+    else if (isOp(bin, "-"))  { op = 0x5C; commutative = false; }
+    else if (isOp(bin, "*"))  { op = 0x59; commutative = true; }
+    else if (isOp(bin, "/"))  { op = 0x5E; commutative = false; }
+    else {
+        throw std::runtime_error("JIT: operador nao suportado: " + bin->getIdentifier());
+    }
+
+    int dst = -1;
+    if (useSSE2()) {
+        if (isTemp(rl)) {
+            dst = rl;
+            emitBinOp(op, dst, rl, rr, w);
+            freeTemp(rr);
+        } else if (commutative && isTemp(rr)) {
+            dst = rr;
+            emitBinOp(op, dst, rr, rl, w);
+        } else {
+            dst = allocTemp();
+            emitMoveReg(dst, rl, w);
+            emitBinOp(op, dst, dst, rr, w);
+            freeTemp(rr);
+        }
+    } else {
+        if (isTemp(rl)) {
+            dst = rl;
+            emitBinOp(op, dst, rl, rr, w);
+            freeTemp(rr);
+        } else if (isTemp(rr)) {
+            dst = rr;
+            emitBinOp(op, dst, rl, rr, w);
+        } else {
+            dst = allocTemp();
+            emitBinOp(op, dst, rl, rr, w);
+        }
+    }
+    return dst;
+}
+
+// =============================================================================
+// Geracao de Codigo: Forward Padrao (EVAL_BATCH / FUSED_SSE)
 // =============================================================================
 
 int JIT::emitExpr(BaseNode* node, LaneWidth w) {
@@ -1275,155 +1736,56 @@ int JIT::emitExpr(BaseNode* node, LaneWidth w) {
 
     if (auto* un = dynamic_cast<UnaryNode*>(node)) {
         const int rChild = emitExpr(un->child, w);
-
-        // --- Grupo A: Hardware Inline ---
-        if (dynamic_cast<SquareNode*>(un)) {
-            const int dst = isTemp(rChild) ? rChild : allocTemp();
-            emitBinOp(0x59, dst, rChild, rChild, w);
-            return dst;
-        }
-        if (dynamic_cast<CubeNode*>(un)) {
-            const int tmp = allocTemp();
-            emitBinOp(0x59, tmp, rChild, rChild, w); // tmp = x * x
-            emitBinOp(0x59, tmp, tmp, rChild, w);    // tmp = (x * x) * x (dst == src1)
-            freeTemp(rChild);
-            return tmp;
-        }
-        if (dynamic_cast<SqrtNode*>(un)) {
-            const int dst = isTemp(rChild) ? rChild : allocTemp();
-            emitSqrt(dst, rChild, w);
-            return dst;
-        }
-        if (dynamic_cast<NegNode*>(un)) {
-            const int maskReg = allocTemp();
-            const void* maskPtr = isF32() ? static_cast<const void*>(&kSignMaskF32)
-                                          : static_cast<const void*>(&kSignMaskF64);
-            emitLoadStaticConst(maskReg, maskPtr, w);
-            emitBitwiseOp(/*isXor=*/true, maskReg, maskReg, rChild, w);
-            freeTemp(rChild);
-            return maskReg;
-        }
-        if (dynamic_cast<AbsNode*>(un)) {
-            const int maskReg = allocTemp();
-            const void* maskPtr = isF32() ? static_cast<const void*>(&kAbsMaskF32)
-                                          : static_cast<const void*>(&kAbsMaskF64);
-            emitLoadStaticConst(maskReg, maskPtr, w);
-            emitBitwiseOp(/*isXor=*/false, maskReg, maskReg, rChild, w);
-            freeTemp(rChild);
-            return maskReg;
-        }
-        if (dynamic_cast<InvNode*>(un)) {
-            const int oneReg = allocTemp();
-            const void* onePtr = isF32() ? static_cast<const void*>(&kOneF32)
-                                         : static_cast<const void*>(&kOneF64);
-            emitLoadStaticConst(oneReg, onePtr, w);
-            emitBinOp(0x5E, oneReg, oneReg, rChild, w); // oneReg = 1.0 / x (dst == src1)
-            freeTemp(rChild);
-            return oneReg;
-        }
-        if (dynamic_cast<ReluNode*>(un)) {
-            const int zeroReg = allocTemp();
-            emitZeroReg(zeroReg);
-            // vmax(zero, x): mantem x como 2o operando (propaga NaN) com dst == src1
-            emitBinOp(0x5F, zeroReg, zeroReg, rChild, w);
-            freeTemp(rChild);
-            return zeroReg;
-        }
-
-        // --- Grupo B: Transcendentais via libmvec / libm ---
-        MathFunc mf = MathFunc::EXP;
-        if (dynamic_cast<ExpNode*>(un))       mf = MathFunc::EXP;
-        else if (dynamic_cast<LogNode*>(un))  mf = MathFunc::LOG;
-        else if (dynamic_cast<SinNode*>(un))  mf = MathFunc::SIN;
-        else if (dynamic_cast<CosNode*>(un))  mf = MathFunc::COS;
-        else if (dynamic_cast<TanhNode*>(un)) mf = MathFunc::TANH;
-        else if (dynamic_cast<ErfNode*>(un))  mf = MathFunc::ERF;
-        else {
-            throw std::runtime_error("JIT: operador unario nao suportado: " + un->getIdentifier());
-        }
-
-        const int dst = isTemp(rChild) ? rChild : allocTemp();
-        const uint32_t allMask = (maxRegs_ == 32) ? 0xFFFFFFFFu : 0xFFFFu;
-        const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
-        const uint32_t saveMask = liveMask & ~(1u << dst);
-        emitMathCall(mf, dst, rChild, -1, saveMask, w);
-        return dst;
+        return emitUnaryOp(un, rChild, w);
     }
 
     if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
-        if (dynamic_cast<PowNode*>(bin)) {
-            const int nl = computeTempNeed(bin->left);
-            const int nr = computeTempNeed(bin->right);
-            int rl, rr;
-            if (nl >= nr) {
-                rl = emitExpr(bin->left, w);
-                rr = emitExpr(bin->right, w);
-            } else {
-                rr = emitExpr(bin->right, w);
-                rl = emitExpr(bin->left, w);
-            }
+        if (!dynamic_cast<PowNode*>(bin)) {
+            FMAMatch fma = matchFMA(bin);
+            if (fma.matched) {
+                BaseNode* nodes[3] = {fma.a, fma.b, fma.c};
+                int needs[3] = {
+                    computeTempNeed(fma.a, true),
+                    computeTempNeed(fma.b, true),
+                    computeTempNeed(fma.c, true)
+                };
+                int order[3] = {0, 1, 2};
+                std::sort(order, order + 3, [&](int i, int j) { return needs[i] > needs[j]; });
 
-            int dst = -1;
-            if (isTemp(rl)) {
-                dst = rl;
-                freeTemp(rr);
-            } else if (isTemp(rr)) {
-                dst = rr;
-            } else {
-                dst = allocTemp();
-            }
+                int regs[3] = {-1, -1, -1};
+                for (int k = 0; k < 3; ++k) {
+                    regs[order[k]] = emitExpr(nodes[order[k]], w);
+                }
 
-            const uint32_t allMask = (maxRegs_ == 32) ? 0xFFFFFFFFu : 0xFFFFu;
-            const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
-            const uint32_t saveMask = liveMask & ~(1u << dst);
-            emitMathCall(MathFunc::POW, dst, rl, rr, saveMask, w);
-            return dst;
+                const int ra = regs[0], rb = regs[1], rc = regs[2];
+                int dst = -1;
+
+                if (isTemp(rc)) {
+                    dst = rc;
+                    emitFMAOp(fma.kind, true, dst, ra, rb, w);
+                    freeTemp(ra);
+                    freeTemp(rb);
+                } else if (isTemp(ra)) {
+                    dst = ra;
+                    emitFMAOp(fma.kind, false, dst, rb, rc, w);
+                    freeTemp(rb);
+                    freeTemp(rc);
+                } else if (isTemp(rb)) {
+                    dst = rb;
+                    emitFMAOp(fma.kind, false, dst, ra, rc, w);
+                    freeTemp(ra);
+                    freeTemp(rc);
+                } else {
+                    dst = allocTemp();
+                    emitMoveReg(dst, rc, w);
+                    emitFMAOp(fma.kind, true, dst, ra, rb, w);
+                }
+                return dst;
+            }
         }
 
-        FMAMatch fma = matchFMA(bin);
-        if (fma.matched) {
-            BaseNode* nodes[3] = {fma.a, fma.b, fma.c};
-            int needs[3] = {
-                computeTempNeed(fma.a),
-                computeTempNeed(fma.b),
-                computeTempNeed(fma.c)
-            };
-            int order[3] = {0, 1, 2};
-            std::sort(order, order + 3, [&](int i, int j) { return needs[i] > needs[j]; });
-
-            int regs[3] = {-1, -1, -1};
-            for (int k = 0; k < 3; ++k) {
-                regs[order[k]] = emitExpr(nodes[order[k]], w);
-            }
-
-            const int ra = regs[0], rb = regs[1], rc = regs[2];
-            int dst = -1;
-
-            if (isTemp(rc)) {
-                dst = rc;
-                emitFMAOp(fma.kind, true, dst, ra, rb, w);
-                freeTemp(ra);
-                freeTemp(rb);
-            } else if (isTemp(ra)) {
-                dst = ra;
-                emitFMAOp(fma.kind, false, dst, rb, rc, w);
-                freeTemp(rb);
-                freeTemp(rc);
-            } else if (isTemp(rb)) {
-                dst = rb;
-                emitFMAOp(fma.kind, false, dst, ra, rc, w);
-                freeTemp(ra);
-                freeTemp(rc);
-            } else {
-                dst = allocTemp();
-                emitMoveReg(dst, rc, w);
-                emitFMAOp(fma.kind, true, dst, ra, rb, w);
-            }
-            return dst;
-        }
-
-        const int nl = computeTempNeed(bin->left);
-        const int nr = computeTempNeed(bin->right);
+        const int nl = computeTempNeed(bin->left, true);
+        const int nr = computeTempNeed(bin->right, true);
         int rl, rr;
         if (nl >= nr) {
             rl = emitExpr(bin->left, w);
@@ -1432,46 +1794,7 @@ int JIT::emitExpr(BaseNode* node, LaneWidth w) {
             rr = emitExpr(bin->right, w);
             rl = emitExpr(bin->left, w);
         }
-
-        uint8_t op = 0;
-        bool commutative = false;
-        if (isOp(bin, "+"))       { op = 0x58; commutative = true; }
-        else if (isOp(bin, "-"))  { op = 0x5C; commutative = false; }
-        else if (isOp(bin, "*"))  { op = 0x59; commutative = true; }
-        else if (isOp(bin, "/"))  { op = 0x5E; commutative = false; }
-        else {
-            throw std::runtime_error("JIT: operador nao suportado: " + bin->getIdentifier());
-        }
-
-        int dst = -1;
-        if (useSSE2()) {
-            if (isTemp(rl)) {
-                dst = rl;
-                emitBinOp(op, dst, rl, rr, w);
-                freeTemp(rr);
-            } else if (commutative && isTemp(rr)) {
-                dst = rr;
-                emitBinOp(op, dst, rr, rl, w);
-            } else {
-                dst = allocTemp();
-                emitMoveReg(dst, rl, w);
-                emitBinOp(op, dst, dst, rr, w);
-                freeTemp(rr);
-            }
-        } else {
-            if (isTemp(rl)) {
-                dst = rl;
-                emitBinOp(op, dst, rl, rr, w);
-                freeTemp(rr);
-            } else if (isTemp(rr)) {
-                dst = rr;
-                emitBinOp(op, dst, rl, rr, w);
-            } else {
-                dst = allocTemp();
-                emitBinOp(op, dst, rl, rr, w);
-            }
-        }
-        return dst;
+        return emitBinaryOp(bin, rl, rr, w);
     }
 
     throw std::runtime_error("JIT: tipo de no AST nao suportado.");
@@ -1535,16 +1858,480 @@ void JIT::emitIterationBody(LaneWidth w) {
     }
 }
 
+// =============================================================================
+// Geracao de Codigo: Forward + Backward Fundidos (FUSED_SSE_GRAD)
+// =============================================================================
+
+int JIT::emitForwardGrad(BaseNode* node, LaneWidth w) {
+    auto itNeed = needConst_.find(node);
+    const bool need = (itNeed != needConst_.end() && itNeed->second);
+
+    int resReg = -1;
+    if (!need) {
+        // Subarvore sem constantes: avalia com FMA e pinning completos
+        resReg = emitExpr(node, w);
+    } else if (dynamic_cast<ConstantNode*>(node) || dynamic_cast<VariableNode*>(node)) {
+        resReg = emitExpr(node, w);
+    } else if (auto* un = dynamic_cast<UnaryNode*>(node)) {
+        const int rChild = emitForwardGrad(un->child, w);
+        resReg = emitUnaryOp(un, rChild, w);
+    } else if (auto* bin = dynamic_cast<BinaryNode*>(node)) {
+        const int nl = computeTempNeed(bin->left, false);
+        const int nr = computeTempNeed(bin->right, false);
+        int rl, rr;
+        if (nl >= nr) {
+            rl = emitForwardGrad(bin->left, w);
+            rr = emitForwardGrad(bin->right, w);
+        } else {
+            rr = emitForwardGrad(bin->right, w);
+            rl = emitForwardGrad(bin->left, w);
+        }
+        resReg = emitBinaryOp(bin, rl, rr, w);
+    } else {
+        throw std::runtime_error("JIT: tipo de no AST nao suportado em emitForwardGrad.");
+    }
+
+    auto itSlot = valSlotDisp_.find(node);
+    if (itSlot != valSlotDisp_.end()) {
+        emitStoreVecRspDisp32(resReg, itSlot->second);
+    }
+    return resReg;
+}
+
+void JIT::emitReloadValue(const BaseNode* node, int dst, LaneWidth w) {
+    if (auto* c = dynamic_cast<const ConstantNode*>(node)) {
+        const int idx = constIndex_.at(c);
+        auto pit = pinnedConstReg_.find(idx);
+        if (pit != pinnedConstReg_.end()) {
+            emitMoveReg(dst, pit->second, w);
+        } else {
+            emitLoadConst(dst, idx, w);
+        }
+        return;
+    }
+    if (auto* v = dynamic_cast<const VariableNode*>(node)) {
+        auto pit = pinnedVarReg_.find(v->id);
+        if (pit != pinnedVarReg_.end()) {
+            emitMoveReg(dst, pit->second, w);
+        } else {
+            emitMovR64MemDisp(RAX, regX_, v->id * 8);
+            emitLoadIndexed(dst, RAX, w);
+        }
+        return;
+    }
+    emitLoadVecRspDisp32(dst, valSlotDisp_.at(node));
+}
+
+void JIT::emitBackwardGrad(const BaseNode* node, int adjReg, int dualDepth, LaneWidth w) {
+    if (!node || !needConst_.at(node)) {
+        freeTemp(adjReg);
+        return;
+    }
+
+    // Caso base: folha ConstantNode -> gradSlot[idx] += adjReg
+    if (auto* c = dynamic_cast<const ConstantNode*>(node)) {
+        const int idx = constIndex_.at(c);
+        const int32_t slot = gradSlotDisp_[static_cast<std::size_t>(idx)];
+        const int acc = allocTemp();
+        emitLoadVecRspDisp32(acc, slot);
+        emitBinOp(0x58, acc, acc, adjReg, w);
+        emitStoreVecRspDisp32(acc, slot);
+        freeTemp(acc);
+        freeTemp(adjReg);
+        return;
+    }
+
+    const void* signMaskPtr = isF32() ? static_cast<const void*>(&kSignMaskF32)
+                                      : static_cast<const void*>(&kSignMaskF64);
+    const void* onePtr      = isF32() ? static_cast<const void*>(&kOneF32)
+                                      : static_cast<const void*>(&kOneF64);
+    const void* halfPtr     = isF32() ? static_cast<const void*>(&kHalfF32)
+                                      : static_cast<const void*>(&kHalfF64);
+    const void* threePtr    = isF32() ? static_cast<const void*>(&kThreeF32)
+                                      : static_cast<const void*>(&kThreeF64);
+    const void* erfCoeffPtr = isF32() ? static_cast<const void*>(&kTwoOverSqrtPiF32)
+                                      : static_cast<const void*>(&kTwoOverSqrtPiF64);
+
+    auto negateInPlace = [&](int r) {
+        const int s = allocTemp();
+        emitLoadStaticConst(s, signMaskPtr, w);
+        emitBitwiseOp(/*isXor=*/true, r, r, s, w);
+        freeTemp(s);
+    };
+
+    if (auto* bin = dynamic_cast<const BinaryNode*>(node)) {
+        const bool needL = needConst_.at(bin->left);
+        const bool needR = needConst_.at(bin->right);
+        const int32_t dualSlot = (needL && needR) ? adjSlotDisp_[static_cast<std::size_t>(dualDepth)] : -1;
+
+        if (isOp(node, "+")) {
+            if (needL && needR) {
+                emitStoreVecRspDisp32(adjReg, dualSlot);
+                emitBackwardGrad(bin->left, adjReg, dualDepth + 1, w);
+                const int rAdj = allocTemp();
+                emitLoadVecRspDisp32(rAdj, dualSlot);
+                emitBackwardGrad(bin->right, rAdj, dualDepth + 1, w);
+            } else {
+                emitBackwardGrad(needL ? bin->left : bin->right, adjReg, dualDepth, w);
+            }
+            return;
+        }
+
+        if (isOp(node, "-")) {
+            if (needL && needR) {
+                emitStoreVecRspDisp32(adjReg, dualSlot);
+                emitBackwardGrad(bin->left, adjReg, dualDepth + 1, w);
+                const int rAdj = allocTemp();
+                emitLoadVecRspDisp32(rAdj, dualSlot);
+                negateInPlace(rAdj);
+                emitBackwardGrad(bin->right, rAdj, dualDepth + 1, w);
+            } else if (needL) {
+                emitBackwardGrad(bin->left, adjReg, dualDepth, w);
+            } else {
+                negateInPlace(adjReg);
+                emitBackwardGrad(bin->right, adjReg, dualDepth, w);
+            }
+            return;
+        }
+
+        if (isOp(node, "*")) {
+            if (needL && needR) {
+                emitStoreVecRspDisp32(adjReg, dualSlot);
+                const int tR = allocTemp();
+                emitReloadValue(bin->right, tR, w);
+                emitBinOp(0x59, adjReg, adjReg, tR, w);
+                freeTemp(tR);
+                emitBackwardGrad(bin->left, adjReg, dualDepth + 1, w);
+
+                const int rAdj = allocTemp();
+                emitLoadVecRspDisp32(rAdj, dualSlot);
+                const int tL = allocTemp();
+                emitReloadValue(bin->left, tL, w);
+                emitBinOp(0x59, rAdj, rAdj, tL, w);
+                freeTemp(tL);
+                emitBackwardGrad(bin->right, rAdj, dualDepth + 1, w);
+            } else {
+                const int t = allocTemp();
+                emitReloadValue(needL ? bin->right : bin->left, t, w);
+                emitBinOp(0x59, adjReg, adjReg, t, w);
+                freeTemp(t);
+                emitBackwardGrad(needL ? bin->left : bin->right, adjReg, dualDepth, w);
+            }
+            return;
+        }
+
+        if (isOp(node, "/")) {
+            // q = adj / R; adjL = q; adjR = -(q * v)
+            const int rVal = allocTemp();
+            emitReloadValue(bin->right, rVal, w);
+            emitBinOp(0x5E, adjReg, adjReg, rVal, w);
+            freeTemp(rVal);
+
+            auto makeAdjR = [&](int qReg) {
+                const int vVal = allocTemp();
+                emitLoadVecRspDisp32(vVal, valSlotDisp_.at(node));
+                emitBinOp(0x59, qReg, qReg, vVal, w);
+                emitLoadStaticConst(vVal, signMaskPtr, w);
+                emitBitwiseOp(/*isXor=*/true, qReg, qReg, vVal, w);
+                freeTemp(vVal);
+            };
+
+            if (needL && needR) {
+                emitStoreVecRspDisp32(adjReg, dualSlot);
+                emitBackwardGrad(bin->left, adjReg, dualDepth + 1, w);
+                const int q2 = allocTemp();
+                emitLoadVecRspDisp32(q2, dualSlot);
+                makeAdjR(q2);
+                emitBackwardGrad(bin->right, q2, dualDepth + 1, w);
+            } else if (needL) {
+                emitBackwardGrad(bin->left, adjReg, dualDepth, w);
+            } else {
+                makeAdjR(adjReg);
+                emitBackwardGrad(bin->right, adjReg, dualDepth, w);
+            }
+            return;
+        }
+
+        if (dynamic_cast<const PowNode*>(bin)) {
+            const uint32_t allMask = (maxRegs_ == 32) ? 0xFFFFFFFFu : 0xFFFFu;
+            if (needL && needR) {
+                emitStoreVecRspDisp32(adjReg, dualSlot);
+            }
+            if (needL) {
+                // adjL = adj * R * L^(R - 1)
+                const int rL   = allocTemp();
+                const int rR   = allocTemp();
+                const int rOne = allocTemp();
+                const int rRm1 = allocTemp();
+                emitReloadValue(bin->left, rL, w);
+                emitReloadValue(bin->right, rR, w);
+                emitLoadStaticConst(rOne, onePtr, w);
+                emitMoveReg(rRm1, rR, w);
+                emitBinOp(0x5C, rRm1, rRm1, rOne, w);
+                freeTemp(rOne);
+
+                const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
+                const uint32_t saveMask = liveMask & ~(1u << rL) & ~(1u << rRm1);
+                emitMathCall(MathFunc::POW, rL, rL, rRm1, saveMask, w);
+                freeTemp(rRm1);
+
+                emitBinOp(0x59, rL, rL, rR, w);
+                freeTemp(rR);
+                emitBinOp(0x59, adjReg, adjReg, rL, w);
+                freeTemp(rL);
+                emitBackwardGrad(bin->left, adjReg, dualDepth + (needR ? 1 : 0), w);
+            }
+            if (needR) {
+                // adjR = adj * v * log(L)
+                const int rAdj = needL ? allocTemp() : adjReg;
+                if (needL) {
+                    emitLoadVecRspDisp32(rAdj, dualSlot);
+                }
+                const int rL = allocTemp();
+                emitReloadValue(bin->left, rL, w);
+                const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
+                const uint32_t saveMask = liveMask & ~(1u << rL);
+                emitMathCall(MathFunc::LOG, rL, rL, -1, saveMask, w);
+
+                const int rV = allocTemp();
+                emitLoadVecRspDisp32(rV, valSlotDisp_.at(node));
+                emitBinOp(0x59, rL, rL, rV, w);
+                freeTemp(rV);
+                emitBinOp(0x59, rAdj, rAdj, rL, w);
+                freeTemp(rL);
+                emitBackwardGrad(bin->right, rAdj, dualDepth + (needL ? 1 : 0), w);
+            }
+            return;
+        }
+
+        throw std::runtime_error("JIT AD: operador binario nao suportado: " + bin->getIdentifier());
+    }
+
+    if (auto* un = dynamic_cast<const UnaryNode*>(node)) {
+        const uint32_t allMask = (maxRegs_ == 32) ? 0xFFFFFFFFu : 0xFFFFu;
+
+        if (dynamic_cast<const NegNode*>(un)) {
+            negateInPlace(adjReg);
+        } else if (dynamic_cast<const SquareNode*>(un)) {
+            // adj *= 2 * u
+            const int u = allocTemp();
+            emitReloadValue(un->child, u, w);
+            emitBinOp(0x58, u, u, u, w);
+            emitBinOp(0x59, adjReg, adjReg, u, w);
+            freeTemp(u);
+        } else if (dynamic_cast<const CubeNode*>(un)) {
+            // adj *= 3 * u^2
+            const int u = allocTemp();
+            const int k = allocTemp();
+            emitReloadValue(un->child, u, w);
+            emitBinOp(0x59, u, u, u, w);
+            emitLoadStaticConst(k, threePtr, w);
+            emitBinOp(0x59, u, u, k, w);
+            emitBinOp(0x59, adjReg, adjReg, u, w);
+            freeTemp(k);
+            freeTemp(u);
+        } else if (dynamic_cast<const SqrtNode*>(un)) {
+            // adj *= 0.5 / v
+            const int v = allocTemp();
+            const int k = allocTemp();
+            emitLoadVecRspDisp32(v, valSlotDisp_.at(node));
+            emitLoadStaticConst(k, halfPtr, w);
+            emitBinOp(0x59, adjReg, adjReg, k, w);
+            emitBinOp(0x5E, adjReg, adjReg, v, w);
+            freeTemp(k);
+            freeTemp(v);
+        } else if (dynamic_cast<const InvNode*>(un)) {
+            // adj *= -v^2
+            const int v = allocTemp();
+            emitLoadVecRspDisp32(v, valSlotDisp_.at(node));
+            emitBinOp(0x59, v, v, v, w);
+            emitBinOp(0x59, adjReg, adjReg, v, w);
+            emitLoadStaticConst(v, signMaskPtr, w);
+            emitBitwiseOp(/*isXor=*/true, adjReg, adjReg, v, w);
+            freeTemp(v);
+        } else if (dynamic_cast<const ExpNode*>(un)) {
+            // adj *= v
+            const int v = allocTemp();
+            emitLoadVecRspDisp32(v, valSlotDisp_.at(node));
+            emitBinOp(0x59, adjReg, adjReg, v, w);
+            freeTemp(v);
+        } else if (dynamic_cast<const LogNode*>(un)) {
+            // adj /= u
+            const int u = allocTemp();
+            emitReloadValue(un->child, u, w);
+            emitBinOp(0x5E, adjReg, adjReg, u, w);
+            freeTemp(u);
+        } else if (dynamic_cast<const TanhNode*>(un)) {
+            // adj *= (1 - v^2)
+            const int v = allocTemp();
+            const int one = allocTemp();
+            emitLoadVecRspDisp32(v, valSlotDisp_.at(node));
+            emitLoadStaticConst(one, onePtr, w);
+            if (enableFMA_) {
+                emitFMAOp(FMAKind::FNMADD, true, one, v, v, w);
+            } else {
+                emitBinOp(0x59, v, v, v, w);
+                emitBinOp(0x5C, one, one, v, w);
+            }
+            emitBinOp(0x59, adjReg, adjReg, one, w);
+            freeTemp(one);
+            freeTemp(v);
+        } else if (dynamic_cast<const SinNode*>(un)) {
+            // adj *= cos(u)
+            const int u = allocTemp();
+            emitReloadValue(un->child, u, w);
+            const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
+            const uint32_t saveMask = liveMask & ~(1u << u);
+            emitMathCall(MathFunc::COS, u, u, -1, saveMask, w);
+            emitBinOp(0x59, adjReg, adjReg, u, w);
+            freeTemp(u);
+        } else if (dynamic_cast<const CosNode*>(un)) {
+            // adj *= -sin(u)
+            const int u = allocTemp();
+            emitReloadValue(un->child, u, w);
+            const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
+            const uint32_t saveMask = liveMask & ~(1u << u);
+            emitMathCall(MathFunc::SIN, u, u, -1, saveMask, w);
+            emitBinOp(0x59, adjReg, adjReg, u, w);
+            emitLoadStaticConst(u, signMaskPtr, w);
+            emitBitwiseOp(/*isXor=*/true, adjReg, adjReg, u, w);
+            freeTemp(u);
+        } else if (dynamic_cast<const ErfNode*>(un)) {
+            // adj *= (2 / sqrt(pi)) * exp(-u^2)  [vetorizado via libmvec]
+            const int u = allocTemp();
+            const int s = allocTemp();
+            emitReloadValue(un->child, u, w);
+            emitBinOp(0x59, u, u, u, w);
+            emitLoadStaticConst(s, signMaskPtr, w);
+            emitBitwiseOp(/*isXor=*/true, u, u, s, w);
+            freeTemp(s);
+
+            const uint32_t liveMask = pinnedMask_ | ((allMask & ~pinnedMask_) & ~freeMask_);
+            const uint32_t saveMask = liveMask & ~(1u << u);
+            emitMathCall(MathFunc::EXP, u, u, -1, saveMask, w);
+
+            const int k = allocTemp();
+            emitLoadStaticConst(k, erfCoeffPtr, w);
+            emitBinOp(0x59, u, u, k, w);
+            emitBinOp(0x59, adjReg, adjReg, u, w);
+            freeTemp(k);
+            freeTemp(u);
+        } else if (dynamic_cast<const AbsNode*>(un)) {
+            // adj *= sign(u)  -> adj ^ (u & signMask)
+            const int u = allocTemp();
+            const int mask = allocTemp();
+            emitReloadValue(un->child, u, w);
+            emitLoadStaticConst(mask, signMaskPtr, w);
+            emitBitwiseOp(/*isXor=*/false, u, u, mask, w);
+            emitBitwiseOp(/*isXor=*/true, adjReg, adjReg, u, w);
+            freeTemp(mask);
+            freeTemp(u);
+        } else if (dynamic_cast<const ReluNode*>(un)) {
+            // adj *= (u > 0 ? 1 : 0)
+            const int u = allocTemp();
+            emitReloadValue(un->child, u, w);
+            emitMaskGtZero(adjReg, u, adjReg, w);
+            freeTemp(u);
+        } else {
+            throw std::runtime_error("JIT AD: operador unario nao suportado: " + un->getIdentifier());
+        }
+
+        emitBackwardGrad(un->child, adjReg, dualDepth, w);
+        return;
+    }
+
+    throw std::runtime_error("JIT AD: tipo de no AST nao suportado.");
+}
+
+void JIT::emitGradIterationBody(LaneWidth w) {
+    for (const auto& [vId, reg] : pinnedVarsOrdered_) {
+        emitMovR64MemDisp(RAX, regX_, vId * 8);
+        emitLoadIndexed(reg, RAX, w);
+    }
+
+    resetTemps();
+    const int resReg = emitForwardGrad(ast_, w);
+
+    const int yReg = allocTemp();
+    emitLoadIndexed(yReg, regY_, w);
+
+    // Garante que diffReg seja um registrador temporario (nunca sobrescreve pinado)
+    int diffReg = -1;
+    if (useSSE2()) {
+        if (isTemp(resReg)) {
+            diffReg = resReg;
+            emitBinOp(0x5C, diffReg, resReg, yReg, w);
+            freeTemp(yReg);
+        } else {
+            diffReg = allocTemp();
+            emitMoveReg(diffReg, resReg, w);
+            emitBinOp(0x5C, diffReg, diffReg, yReg, w);
+            freeTemp(yReg);
+        }
+    } else {
+        diffReg = yReg;
+        emitBinOp(0x5C, diffReg, resReg, yReg, w);
+        freeTemp(resReg);
+    }
+
+    // Acumula SSE += diff * diff
+    const bool accInMem = (accSlotDisp_ >= 0);
+    const int acc = accInMem ? allocTemp() : accReg_;
+    if (accInMem) {
+        emitLoadVecRspDisp32(acc, accSlotDisp_);
+    }
+
+    if (enableFMA_) {
+        emitFMAOp(FMAKind::FMADD, true, acc, diffReg, diffReg, w);
+    } else {
+        const int sq = allocTemp();
+        emitBinOp(0x59, sq, diffReg, diffReg, w);
+        emitBinOp(0x58, acc, acc, sq, w);
+        freeTemp(sq);
+    }
+
+    if (accInMem) {
+        emitStoreVecRspDisp32(acc, accSlotDisp_);
+        freeTemp(acc);
+    }
+
+    // Dispara AD reverso usando diff = (y_hat - y) como adjunto inicial (fator 2/n no wrapper C++)
+    emitBackwardGrad(ast_, diffReg, 0, w);
+}
+
+// =============================================================================
+// Compilacao Principal
+// =============================================================================
+
 void JIT::compile() {
     buf_.clear();
-    buf_.reserve(1024);
+    buf_.reserve(kernel_ == JITKernel::FUSED_SSE_GRAD ? 2048 : 1024);
     hasMathCalls_ = false;
     frameBytes_ = 0;
+    numCoeffs_ = 0;
+    gradOutPtrDisp_ = -1;
+    gradSlotDisp_.clear();
+    adjSlotDisp_.clear();
+    needConst_.clear();
+    valSlotDisp_.clear();
+    maxDualDepth_ = 0;
+    defaultCoeffsF64_.clear();
+    defaultCoeffsF32_.clear();
+    constIndex_.clear();
 
     std::unordered_map<int, int> varCounts;
     std::unordered_map<int, int> constCounts;
     analyzeAST(ast_, varCounts, constCounts);
+    numCoeffs_ = defaultCoeffsF64_.size();
     planRegisterPinning(varCounts, constCounts);
+
+    const bool isGrad = (kernel_ == JITKernel::FUSED_SSE_GRAD);
+    const bool isSSE  = (kernel_ == JITKernel::FUSED_SSE || isGrad);
+
+    if (isGrad) {
+        analyzeGradNeeds(ast_);
+        maxDualDepth_ = computeDualDepth(ast_);
+    }
 
     if (hasMathCalls_) {
         regX_   = RBX;
@@ -1562,6 +2349,28 @@ void JIT::compile() {
         regEnd_ = R9;
     }
 
+    // Calcula tamanho do frame de pilha respeitando area reservada de emitMathCall e alinhamento ABI
+    const int32_t vb = vecByteWidth();
+    int32_t cursor = 0;
+    if (hasMathCalls_) {
+        cursor = (maxRegs_ + 3) * vb;
+    } else if (accSlotDisp_ >= 0) {
+        cursor = vb;
+    }
+
+    if (isGrad) {
+        layoutGradFrame(cursor);
+    }
+
+    if (hasMathCalls_) {
+        // 6 pushes (48B) -> rsp = 16k+8; frameBytes_ = 16m+8 garante rsp % 16 == 0 antes de call
+        frameBytes_ = ((cursor + 15) & ~15) + 8;
+    } else if (cursor > 0) {
+        frameBytes_ = (cursor + 15) & ~15;
+    } else {
+        frameBytes_ = 0;
+    }
+
     const int laneScale = isF32() ? 2 : 1;
     const int simdWidth = (mode_ == SIMDMode::AVX512_FMA) ? (8 * laneScale)
                         : (mode_ == SIMDMode::AVX2_FMA)   ? (4 * laneScale) : 1;
@@ -1571,32 +2380,54 @@ void JIT::compile() {
 
     // 1) Prologo
     if (hasMathCalls_) {
-        // 6 pushes (48B) -> rsp = 16k+8; sub (16m+8) -> rsp alinhado em 16B antes de qualquer call
         emitPushReg(RBP);
         emitPushReg(RBX);
         emitPushReg(R12);
         emitPushReg(R13);
         emitPushReg(R14);
         emitPushReg(R15);
-        frameBytes_ = (maxRegs_ + 3) * vecByteWidth() + 8;
         emitSubRspImm32(frameBytes_);
+
+        if (isGrad) {
+            emitStoreGprRspDisp32(R8, gradOutPtrDisp_);
+        }
 
         emitMovR64R64(regX_, RDI);
         emitMovR64R64(regC_, RSI);
         emitMovR64R64(regY_, RDX);
         emitMovR64R64(regN_, RCX);
+    } else if (frameBytes_ > 0) {
+        emitSubRspImm32(frameBytes_);
+        if (isGrad) {
+            // Salva 5o argumento (grad_out em R8) antes de regI_ (R8) ser zerado
+            emitStoreGprRspDisp32(R8, gradOutPtrDisp_);
+        }
     }
 
     for (const auto& [cIdx, reg] : pinnedConstsOrdered_) {
         emitLoadConst(reg, cIdx, vecLane);
     }
-    if (kernel_ == JITKernel::FUSED_SSE) {
+
+    if (isSSE) {
         if (accSlotDisp_ >= 0) {
-            emitZeroReg(0);
-            emitStoreVecRspDisp32(0, accSlotDisp_);
+            resetTemps();
+            const int z = allocTemp();
+            emitZeroReg(z);
+            emitStoreVecRspDisp32(z, accSlotDisp_);
+            freeTemp(z);
         } else {
             emitZeroReg(accReg_);
         }
+    }
+
+    if (isGrad && numCoeffs_ > 0) {
+        resetTemps();
+        const int z = allocTemp();
+        emitZeroReg(z);
+        for (std::size_t c = 0; c < numCoeffs_; ++c) {
+            emitStoreVecRspDisp32(z, gradSlotDisp_[c]);
+        }
+        freeTemp(z);
     }
 
     emitXorR32Self(regI_);
@@ -1610,20 +2441,32 @@ void JIT::compile() {
         emitCmpR64R64(regI_, regEnd_);
         const std::size_t jumpToTail = emitJaeRel32Placeholder();
 
-        emitIterationBody(vecLane);
+        if (isGrad) {
+            emitGradIterationBody(vecLane);
+        } else {
+            emitIterationBody(vecLane);
+        }
 
         emitAddR64Imm8(regI_, static_cast<int8_t>(simdWidth));
         emitJmpRel32(vecLoopStart);
 
         patchRel32(jumpToTail, buf_.size());
 
-        if (kernel_ == JITKernel::FUSED_SSE) {
+        if (isSSE) {
             if (accSlotDisp_ >= 0) {
                 emitLoadVecRspDisp32(0, accSlotDisp_);
                 emitHorizontalSumToScalar(0);
                 emitStoreVecRspDisp32(0, accSlotDisp_);
             } else {
                 emitHorizontalSumToScalar(accReg_);
+            }
+        }
+
+        if (isGrad) {
+            for (std::size_t c = 0; c < numCoeffs_; ++c) {
+                emitLoadVecRspDisp32(0, gradSlotDisp_[c]);
+                emitHorizontalSumToScalar(0);
+                emitStoreVecRspDisp32(0, gradSlotDisp_[c]);
             }
         }
     }
@@ -1633,7 +2476,11 @@ void JIT::compile() {
     emitCmpR64R64(regI_, regN_);
     const std::size_t jumpToDone = emitJaeRel32Placeholder();
 
-    emitIterationBody(LaneWidth::SCALAR);
+    if (isGrad) {
+        emitGradIterationBody(LaneWidth::SCALAR);
+    } else {
+        emitIterationBody(LaneWidth::SCALAR);
+    }
 
     emitAddR64Imm8(regI_, 1);
     emitJmpRel32(scalarLoopStart);
@@ -1641,13 +2488,23 @@ void JIT::compile() {
     patchRel32(jumpToDone, buf_.size());
 
     // 4) Epilogo
-    if (kernel_ == JITKernel::FUSED_SSE) {
+    if (isGrad && numCoeffs_ > 0) {
+        const int32_t elemBytes = traitsFor(precision_).elemBytes;
+        emitLoadGprRspDisp32(R10, gradOutPtrDisp_);
+        for (std::size_t c = 0; c < numCoeffs_; ++c) {
+            emitLoadVecRspDisp32(1, gradSlotDisp_[c]);
+            emitStoreScalarMemDisp(1, R10, static_cast<int32_t>(c) * elemBytes);
+        }
+    }
+
+    if (isSSE) {
         if (accSlotDisp_ >= 0) {
             emitLoadVecRspDisp32(0, accSlotDisp_);
         } else {
             emitMoveReg(0, accReg_, LaneWidth::SCALAR);
         }
     }
+
     if (hasMathCalls_) {
         emitAddRspImm32(frameBytes_);
         emitPopReg(R15);
@@ -1656,7 +2513,10 @@ void JIT::compile() {
         emitPopReg(R12);
         emitPopReg(RBX);
         emitPopReg(RBP);
+    } else if (frameBytes_ > 0) {
+        emitAddRspImm32(frameBytes_);
     }
+
     if (!useSSE2()) {
         emitVzeroupper();
     }
@@ -1666,13 +2526,19 @@ void JIT::compile() {
     allocExecutable();
 
     if (debug_) {
-        std::cout << "[JIT] kernel=" << (kernel_ == JITKernel::FUSED_SSE ? "FUSED_SSE" : "EVAL_BATCH")
+        const char* kName = (kernel_ == JITKernel::FUSED_SSE_GRAD) ? "FUSED_SSE_GRAD"
+                          : (kernel_ == JITKernel::FUSED_SSE)      ? "FUSED_SSE"
+                                                                   : "EVAL_BATCH";
+        std::cout << "[JIT] kernel=" << kName
                   << " | prec=" << precisionName(precision_)
                   << " | mode=" << modeName(mode_)
                   << " | width=" << simdWidth
                   << " | fma=" << (enableFMA_ ? "ON" : "OFF")
                   << " | mathCalls=" << (hasMathCalls_ ? "ON" : "OFF")
                   << " | libmvec=" << (libmvecAvailable() ? "ON" : "FALLBACK")
+                  << " | coeffs=" << numCoeffs_
+                  << " | valSlots=" << valSlotDisp_.size()
+                  << " | frame=" << frameBytes_
                   << " | bytes=" << emittedBytes_ << '\n';
     }
 }

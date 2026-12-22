@@ -1990,6 +1990,7 @@ std::vector<double> runConstantOptimizerWithGrad(OptimizerType opt,
 }
 
 } // namespace
+
 void SymbolicRegression::optimizeCoefficients() {
     if (config.lbfgsMaxIter <= 0) return;
     using SteadyClock = std::chrono::steady_clock;
@@ -2213,6 +2214,7 @@ void SymbolicRegression::optimizeCoefficients() {
                                    topKDirectFull, probeRuns, probePromoted, probeRejected, fullRuns)
     {
         std::vector<float> coeffsF32Buf;
+        std::vector<float> gradF32Buf;
 
         #pragma omp for schedule(dynamic)
         for (std::size_t cIdx = 0; cIdx < candidates.size(); ++cIdx) {
@@ -2240,7 +2242,61 @@ void SymbolicRegression::optimizeCoefficients() {
                     return true;
                 };
 
-                auto invokeOptimizer = [&](auto&& objFunc) -> std::vector<double> {
+                auto invokeOptimizer = [&](auto&& objFunc, bool allowJITGrad) -> std::vector<double> {
+                    const bool useJITGrad = allowJITGrad &&
+                                            (islandOpt != OptimizerType::NELDER_MEAD);
+                    if (!useJITGrad) {
+                        return runConstantOptimizer(
+                            islandOpt, objFunc, startCoeffs, maxIter,
+                            config.lbfgsHistory, stagePrec, probeSpec);
+                    }
+
+                    try {
+                        auto tCG = SteadyClock::now();
+                        JIT jitGrad = JIT::compileMSEGrad(
+                            ind.ast, vars, config.simdMode, config.enableFMA, false, stagePrec);
+                        totalCompileSec += secSince(tCG);
+                        ++totalCompiles;
+
+                        if (stagePrec == Precision::F32) {
+                            auto vg = [&](const std::vector<double>& c, std::vector<double>& g) -> double {
+                                auto tE = SteadyClock::now();
+                                toFloatCoeffs(c, coeffsF32Buf);
+                                gradF32Buf.resize(c.size());
+                                const float mf = jitGrad.evalMSEGrad(
+                                    X_ptrs_f32_.data(), coeffsF32Buf.data(), Y_f32_.data(), n, gradF32Buf.data());
+                                g.resize(c.size());
+                                for (std::size_t k = 0; k < c.size(); ++k) {
+                                    g[k] = static_cast<double>(gradF32Buf[k]);
+                                }
+                                totalEvalSec += secSince(tE);
+                                ++totalEvals;
+                                return static_cast<double>(mf);
+                            };
+                            return runConstantOptimizerWithGrad(
+                                islandOpt, objFunc, vg, startCoeffs, maxIter,
+                                config.lbfgsHistory, stagePrec, probeSpec);
+                        } else {
+                            auto vg = [&](const std::vector<double>& c, std::vector<double>& g) -> double {
+                                auto tE = SteadyClock::now();
+                                g.resize(c.size());
+                                const double m = jitGrad.evalMSEGrad(
+                                    X_ptrs_f64_.data(), c.data(), Y.data(), n, g.data());
+                                totalEvalSec += secSince(tE);
+                                ++totalEvals;
+                                return m;
+                            };
+                            return runConstantOptimizerWithGrad(
+                                islandOpt, objFunc, vg, startCoeffs, maxIter,
+                                config.lbfgsHistory, stagePrec, probeSpec);
+                        }
+                    } catch (const std::runtime_error&) {
+                        return runConstantOptimizer(
+                            islandOpt, objFunc, startCoeffs, maxIter,
+                            config.lbfgsHistory, stagePrec, probeSpec);
+                    }
+
+                    /* --- Codigo antigo (TapeGrad em C++ controlado por adGradEnabled()) ---
                     const bool useAD = adGradEnabled() &&
                                        (islandOpt != OptimizerType::NELDER_MEAD);
                     if (!useAD) {
@@ -2273,6 +2329,7 @@ void SymbolicRegression::optimizeCoefficients() {
                             islandOpt, objFunc, vg, startCoeffs, maxIter,
                             config.lbfgsHistory, stagePrec, probeSpec);
                     }
+                    */
                 };
 
                 auto finalizeMSE = [&](auto&& exactEval) -> double {
@@ -2318,7 +2375,7 @@ void SymbolicRegression::optimizeCoefficients() {
                         };
 
                         ++totalLbfgs;
-                        outCoeffs = invokeOptimizer(lbfgsFunc);
+                        outCoeffs = invokeOptimizer(lbfgsFunc, true);
                         outMSE = finalizeMSE(exactEval);
                     } catch (const std::runtime_error&) {
                         usedJIT = false;
@@ -2340,7 +2397,7 @@ void SymbolicRegression::optimizeCoefficients() {
                     };
 
                     ++totalLbfgs;
-                    outCoeffs = invokeOptimizer(lbfgsFunc);
+                    outCoeffs = invokeOptimizer(lbfgsFunc, false);
                     outMSE = finalizeMSE(exactEval);
                 }
                 stageWallAcc += secSince(tStage);
@@ -2532,6 +2589,7 @@ void SymbolicRegression::optimizeCoefficients() {
                   << " | evals=" << b.kernelEvals << " (" << b.kernelEvalSec << "s thr)\n";
     }
 }
+
 void SymbolicRegression::updateFitness() {
     using SteadyClock = std::chrono::steady_clock;
     const double n = static_cast<double>(X.size());

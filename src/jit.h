@@ -20,7 +20,8 @@ enum class SIMDMode {
 
 enum class JITKernel {
     EVAL_BATCH,
-    FUSED_SSE
+    FUSED_SSE,
+    FUSED_SSE_GRAD
 };
 
 enum class Precision {
@@ -38,6 +39,12 @@ using JITSSEFuncF64 = double (*)(const double* const* X_cols,
                                  const double* Y,
                                  std::size_t n);
 
+using JITSSEGradFuncF64 = double (*)(const double* const* X_cols,
+                                     const double* coeffs,
+                                     const double* Y,
+                                     std::size_t n,
+                                     double* grad_out);
+
 using JITBatchFuncF32 = void (*)(const float* const* X_cols,
                                  const float* coeffs,
                                  float* out,
@@ -48,8 +55,15 @@ using JITSSEFuncF32 = float (*)(const float* const* X_cols,
                                 const float* Y,
                                 std::size_t n);
 
-using JITBatchFunc = JITBatchFuncF64;
-using JITSSEFunc   = JITSSEFuncF64;
+using JITSSEGradFuncF32 = float (*)(const float* const* X_cols,
+                                    const float* coeffs,
+                                    const float* Y,
+                                    std::size_t n,
+                                    float* grad_out);
+
+using JITBatchFunc   = JITBatchFuncF64;
+using JITSSEFunc     = JITSSEFuncF64;
+using JITSSEGradFunc = JITSSEGradFuncF64;
 
 class JITCodeArena {
 public:
@@ -103,6 +117,13 @@ public:
                           bool debug = false,
                           Precision precision = Precision::F64);
 
+    static JIT compileMSEGrad(BaseNode* ast,
+                              std::vector<std::string> vars,
+                              SIMDMode requestedMode = SIMDMode::AUTO,
+                              bool enableFMA = true,
+                              bool debug = false,
+                              Precision precision = Precision::F64);
+
     static std::shared_ptr<JITCodeArena> threadArena();
 
     ~JIT();
@@ -113,12 +134,15 @@ public:
     JIT(JIT&& other) noexcept;
     JIT& operator=(JIT&& other) noexcept;
 
-    JITBatchFuncF64 getBatchFunc() const noexcept { return reinterpret_cast<JITBatchFuncF64>(code_); }
-    JITSSEFuncF64 getSSEFunc() const noexcept     { return reinterpret_cast<JITSSEFuncF64>(code_); }
-    JITBatchFuncF64 getBatchFuncF64() const noexcept { return reinterpret_cast<JITBatchFuncF64>(code_); }
-    JITSSEFuncF64 getSSEFuncF64() const noexcept     { return reinterpret_cast<JITSSEFuncF64>(code_); }
-    JITBatchFuncF32 getBatchFuncF32() const noexcept { return reinterpret_cast<JITBatchFuncF32>(code_); }
-    JITSSEFuncF32 getSSEFuncF32() const noexcept     { return reinterpret_cast<JITSSEFuncF32>(code_); }
+    JITBatchFuncF64   getBatchFunc() const noexcept      { return reinterpret_cast<JITBatchFuncF64>(code_); }
+    JITSSEFuncF64     getSSEFunc() const noexcept        { return reinterpret_cast<JITSSEFuncF64>(code_); }
+    JITSSEGradFuncF64 getSSEGradFunc() const noexcept    { return reinterpret_cast<JITSSEGradFuncF64>(code_); }
+    JITBatchFuncF64   getBatchFuncF64() const noexcept   { return reinterpret_cast<JITBatchFuncF64>(code_); }
+    JITSSEFuncF64     getSSEFuncF64() const noexcept     { return reinterpret_cast<JITSSEFuncF64>(code_); }
+    JITSSEGradFuncF64 getSSEGradFuncF64() const noexcept { return reinterpret_cast<JITSSEGradFuncF64>(code_); }
+    JITBatchFuncF32   getBatchFuncF32() const noexcept   { return reinterpret_cast<JITBatchFuncF32>(code_); }
+    JITSSEFuncF32     getSSEFuncF32() const noexcept     { return reinterpret_cast<JITSSEFuncF32>(code_); }
+    JITSSEGradFuncF32 getSSEGradFuncF32() const noexcept { return reinterpret_cast<JITSSEGradFuncF32>(code_); }
     void* getFunc() const noexcept { return code_; }
 
     void evalBatch(const double* const* X_cols, double* out, std::size_t n) const;
@@ -135,12 +159,27 @@ public:
     float evalMSE(const float* const* X_cols, const float* coeffs, const float* Y, std::size_t n) const;
     float evalMSE(const float* const* X_cols, const float* Y, std::size_t n) const;
 
+    double evalSSEGrad(const double* const* X_cols, const double* coeffs,
+                       const double* Y, std::size_t n, double* grad_out) const;
+    double evalMSEGrad(const double* const* X_cols, const double* coeffs,
+                       const double* Y, std::size_t n, double* grad_out) const;
+    double evalMSEGrad(const double* const* X_cols,
+                       const double* Y, std::size_t n, double* grad_out) const;
+
+    float evalSSEGrad(const float* const* X_cols, const float* coeffs,
+                      const float* Y, std::size_t n, float* grad_out) const;
+    float evalMSEGrad(const float* const* X_cols, const float* coeffs,
+                      const float* Y, std::size_t n, float* grad_out) const;
+    float evalMSEGrad(const float* const* X_cols,
+                      const float* Y, std::size_t n, float* grad_out) const;
+
     SIMDMode activeMode() const noexcept { return mode_; }
     JITKernel kernelType() const noexcept { return kernel_; }
     Precision precision() const noexcept { return precision_; }
     bool fmaEnabled() const noexcept { return enableFMA_; }
     bool usingArena() const noexcept { return arena_ != nullptr; }
     bool hasMathCalls() const noexcept { return hasMathCalls_; }
+    std::size_t numCoeffs() const noexcept { return numCoeffs_; }
     std::size_t codeBytes() const noexcept { return emittedBytes_; }
     std::size_t mappedBytes() const noexcept { return mappedBytes_; }
 
@@ -180,7 +219,7 @@ private:
         BaseNode* b = nullptr;
         BaseNode* c = nullptr;
     };
-    
+
     static constexpr int RAX = 0;
     static constexpr int RCX = 1;
     static constexpr int RDX = 2;
@@ -190,6 +229,7 @@ private:
     static constexpr int RDI = 7;
     static constexpr int R8  = 8;
     static constexpr int R9  = 9;
+    static constexpr int R10 = 10;
     static constexpr int R12 = 12;
     static constexpr int R13 = 13;
     static constexpr int R14 = 14;
@@ -212,6 +252,15 @@ private:
     bool debug_ = false;
     bool hasMathCalls_ = false;
     int32_t frameBytes_ = 0;
+
+    // Metadados do kernel FUSED_SSE_GRAD
+    std::size_t numCoeffs_ = 0;
+    int32_t gradOutPtrDisp_ = -1;
+    std::vector<int32_t> gradSlotDisp_;
+    std::vector<int32_t> adjSlotDisp_;
+    std::unordered_map<const BaseNode*, bool> needConst_;
+    std::unordered_map<const BaseNode*, int32_t> valSlotDisp_;
+    int maxDualDepth_ = 0;
 
     std::vector<double> defaultCoeffsF64_;
     std::vector<float> defaultCoeffsF32_;
@@ -276,26 +325,40 @@ private:
     void emitMoveReg(int dst, int src, LaneWidth w);
     void emitStoreVecRspDisp32(int reg, int32_t disp);
     void emitLoadVecRspDisp32(int reg, int32_t disp);
+    void emitStoreScalarMemDisp(int srcXmm, int baseGpr, int32_t disp);
     void emitLoadStaticConst(int dst, const void* ptr, LaneWidth w);
     void emitLoadIndexed(int dst, int base, LaneWidth w);
     void emitStoreIndexed(int src, LaneWidth w);
     void emitLoadConst(int dst, int idx, LaneWidth w);
     void emitBinOp(uint8_t opcode, int dst, int src1, int src2, LaneWidth w);
     void emitBitwiseOp(bool isXor, int dst, int src1, int src2, LaneWidth w);
+    void emitMaskGtZero(int dst, int condReg, int valReg, LaneWidth w);
     void emitSqrt(int dst, int src, LaneWidth w);
     void emitFMAOp(FMAKind kind, bool use231, int dst, int src1, int src2, LaneWidth w);
     void emitHorizontalSumToScalar(int acc);
     void emitMathCall(MathFunc fn, int dst, int arg0, int arg1, uint32_t saveMask, LaneWidth w);
 
     static bool isOp(const BaseNode* n, const char* sym);
+    static bool isLeafNode(const BaseNode* n) noexcept;
     static void* resolveMathFn(MathFunc fn, SIMDMode mode, Precision prec, LaneWidth w);
     FMAMatch matchFMA(BaseNode* node) const;
     void analyzeAST(BaseNode* node,
                     std::unordered_map<int, int>& varCounts,
                     std::unordered_map<int, int>& constCounts);
-    int computeTempNeed(BaseNode* node) const;
+    int computeTempNeed(BaseNode* node, bool allowFMA = true) const;
     void planRegisterPinning(const std::unordered_map<int, int>& varCounts,
                              const std::unordered_map<int, int>& constCounts);
+
+    // Analise e emissao de AD reverso (FUSED_SSE_GRAD)
+    bool analyzeGradNeeds(const BaseNode* node);
+    int  computeDualDepth(const BaseNode* node) const;
+    void layoutGradFrame(int32_t& cursor);
+    int  emitUnaryOp(UnaryNode* un, int rChild, LaneWidth w);
+    int  emitBinaryOp(BinaryNode* bin, int rl, int rr, LaneWidth w);
+    int  emitForwardGrad(BaseNode* node, LaneWidth w);
+    void emitReloadValue(const BaseNode* node, int dst, LaneWidth w);
+    void emitBackwardGrad(const BaseNode* node, int adjReg, int dualDepth, LaneWidth w);
+    void emitGradIterationBody(LaneWidth w);
 
     void resetTemps() noexcept;
     bool isTemp(int r) const noexcept;
