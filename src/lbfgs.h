@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,14 @@ struct Options {
     double curv_yy_min = 1e-24;    // piso de ||y||^2 para aceitar par (s, y)
     double curv_rel_min = 1e-12;   // piso relativo sy > curv_rel_min * ||s|| * ||y||
 
+    // Sonda embutida (Probe -> Full preservando historico S, Y)
+    int probe_iter = 0;               // 0 = desabilitado
+    double probe_improve_ratio = 0.0; // exige (fx0 - fx) / fx0 >= probe_improve_ratio
+    double probe_auto_pass_fx = 0.0;  // se > 0, promove se fx <= probe_auto_pass_fx
+    bool* probe_promoted_out = nullptr;
+    double* probe_sec_out = nullptr;
+    double* final_fx_out = nullptr;
+
     static Options forF64(int max_it = 100,
                           int m = 10,
                           double tol = 1e-5,
@@ -43,6 +52,7 @@ namespace detail {
 
 using ObjectiveF64 = double (*)(const void* ctx, const std::vector<double>& x);
 using ObjectiveF32 = double (*)(const void* ctx, const std::vector<float>& x);
+using ValueGradF64 = double (*)(void* ctx, const std::vector<double>& x, std::vector<double>& grad);
 
 std::vector<double> numerical_gradient_f64_impl(ObjectiveF64 fn,
                                                 const void* ctx,
@@ -57,6 +67,14 @@ std::vector<float> numerical_gradient_f32_impl(ObjectiveF32 fn,
 std::pair<std::vector<double>, std::vector<std::vector<double>>> l_bfgs_f64_impl(
     ObjectiveF64 fn,
     const void* ctx,
+    const std::vector<double>& x0,
+    const Options& opts);
+
+std::pair<std::vector<double>, std::vector<std::vector<double>>> l_bfgs_f64_grad_impl(
+    ObjectiveF64 eval_fn,
+    const void* eval_ctx,
+    ValueGradF64 vg_fn,
+    void* vg_ctx,
     const std::vector<double>& x0,
     const Options& opts);
 
@@ -105,6 +123,25 @@ std::pair<std::vector<double>, std::vector<std::vector<double>>> L_bfgs(
         return static_cast<double>((*static_cast<const Func*>(ctx))(v));
     };
     return detail::l_bfgs_f64_impl(trampoline, &f, x0, opts);
+}
+
+template <typename EvalFunc, typename ValGradFunc,
+          std::enable_if_t<std::is_invocable_r_v<double, ValGradFunc&,
+                                                 const std::vector<double>&,
+                                                 std::vector<double>&>, int> = 0>
+std::pair<std::vector<double>, std::vector<std::vector<double>>> L_bfgs(
+    const EvalFunc& eval_fn,
+    ValGradFunc&& val_grad_fn,
+    const std::vector<double>& x0,
+    const Options& opts = Options::forF64()) {
+    using VgT = std::remove_reference_t<ValGradFunc>;
+    auto eval_thunk = [](const void* ctx, const std::vector<double>& v) -> double {
+        return static_cast<double>((*static_cast<const EvalFunc*>(ctx))(v));
+    };
+    auto vg_thunk = [](void* ctx, const std::vector<double>& v, std::vector<double>& g) -> double {
+        return static_cast<double>((*static_cast<VgT*>(ctx))(v, g));
+    };
+    return detail::l_bfgs_f64_grad_impl(eval_thunk, &eval_fn, vg_thunk, &val_grad_fn, x0, opts);
 }
 
 template <typename Func>

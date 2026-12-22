@@ -1,8 +1,10 @@
 #include "lbfgs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace lbfgs {
 
@@ -52,6 +54,13 @@ inline double dot(const double* a, const double* b, std::size_t n) noexcept {
     return sum;
 }
 
+inline bool all_finite(const std::vector<double>& v) noexcept {
+    for (double x : v) {
+        if (!std::isfinite(x)) return false;
+    }
+    return true;
+}
+
 inline void axpy(double alpha, const double* x, double* y, std::size_t n) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         y[i] += alpha * x[i];
@@ -68,7 +77,6 @@ inline double quantizeScalar(double v, EvalPrecision p) noexcept {
     return (p == EvalPrecision::F32) ? static_cast<double>(static_cast<float>(v)) : v;
 }
 
-// Calcula x_plus e x_minus exatamente representaveis na precisao de avaliacao
 inline void makePerturbedPoints(double orig,
                                 double h,
                                 EvalPrecision p,
@@ -87,7 +95,6 @@ inline void makePerturbedPoints(double orig,
         x_plus = static_cast<double>(xp);
         x_minus = static_cast<double>(xm);
     } else {
-        // volatile impede o compilador de simplificar (orig + h) - (orig - h) para 2*h
         volatile double vp = orig + h;
         volatile double vm = orig - h;
         double xp = vp;
@@ -144,7 +151,6 @@ inline void two_loop_direction(const std::vector<double>& grad,
     }
 }
 
-// Gradiente numerico com protecao contra cancelamento catastrofico e polos
 template <typename EvalFn>
 void numerical_gradient_core(const EvalFn& eval,
                              std::vector<double>& x,
@@ -195,8 +201,6 @@ void numerical_gradient_core(const EvalFn& eval,
                 });
                 const double noise_floor = 16.0 * eps * f_scale;
 
-                // Se AMBOS f_plus e f_minus ficaram presos no piso de arredondamento de fx,
-                // o passo h foi engolido pelo cancelamento: alarga h e tenta novamente.
                 const bool both_swamped =
                     std::isfinite(fx) &&
                     std::abs(f_plus - fx) <= noise_floor &&
@@ -211,7 +215,6 @@ void numerical_gradient_core(const EvalFn& eval,
                 break;
             }
 
-            // Fallback unilateral se apenas um lado atingiu polo/assintota (ex: DivNode)
             if (plus_ok && std::isfinite(fx)) {
                 const double dx = x_plus - orig;
                 gi = (dx != 0.0) ? ((f_plus - fx) / dx) : 0.0;
@@ -223,7 +226,6 @@ void numerical_gradient_core(const EvalFn& eval,
                 break;
             }
 
-            // Ambos os lados explodiram: reduz passo para tentar escapar do polo
             h *= 0.25;
             gi = 0.0;
         }
@@ -259,7 +261,6 @@ double backtracking_line_search_core(const EvalFn& eval,
             }
         }
 
-        // Passo menor que 1 ULP na precisao de avaliacao: nao ha progresso possivel
         if (!moved) {
             break;
         }
@@ -276,33 +277,57 @@ double backtracking_line_search_core(const EvalFn& eval,
     return 0.0;
 }
 
-// Nucleo unico do L-BFGS (algebra em double; avaliacao respeita opts.eval_precision)
-template <typename EvalFn>
+template <typename EvalFn, typename ValGradFn>
 std::pair<std::vector<double>, std::vector<std::vector<double>>> l_bfgs_core(
     const EvalFn& eval,
+    const ValGradFn& val_grad,
     std::vector<double> x,
     const Options& opts) {
+    constexpr bool kHasExactGrad = !std::is_same_v<ValGradFn, std::nullptr_t>;
     const std::size_t d = x.size();
     std::vector<std::vector<double>> x_store;
+
+    if (opts.probe_promoted_out) *opts.probe_promoted_out = false;
+    if (opts.probe_sec_out)      *opts.probe_sec_out = 0.0;
+    if (opts.final_fx_out)       *opts.final_fx_out = std::numeric_limits<double>::quiet_NaN();
 
     if (d == 0 || opts.max_it <= 0) {
         return {std::move(x), std::move(x_store)};
     }
+
+    const bool use_probe = (opts.probe_iter > 0 && opts.probe_iter < opts.max_it);
+    const auto t_start = std::chrono::steady_clock::now();
 
     for (double& v : x) {
         v = quantizeScalar(v, opts.eval_precision);
     }
 
     double fx = eval(x);
-    if (!std::isfinite(fx)) {
+    auto finish = [&]() -> std::pair<std::vector<double>, std::vector<std::vector<double>>> {
+        if (opts.final_fx_out) *opts.final_fx_out = fx;
         return {std::move(x), std::move(x_store)};
+    };
+
+    if (!std::isfinite(fx)) {
+        return finish();
     }
+    const double fx0 = fx;
+
+    auto compute_grad = [&](std::vector<double>& pt, double f_pt, std::vector<double>& g_out) {
+        if constexpr (kHasExactGrad) {
+            const double fg = val_grad(pt, g_out);
+            if (std::isfinite(fg) && g_out.size() == d && all_finite(g_out)) {
+                return;
+            }
+        }
+        numerical_gradient_core(eval, pt, f_pt, opts, g_out);
+    };
 
     std::vector<double> grad(d);
-    numerical_gradient_core(eval, x, fx, opts, grad);
+    compute_grad(x, fx, grad);
     double grad_norm = std::sqrt(dot(grad.data(), grad.data(), d));
     if (!std::isfinite(grad_norm)) {
-        return {std::move(x), std::move(x_store)};
+        return finish();
     }
 
     if (opts.record_history) {
@@ -368,7 +393,43 @@ std::pair<std::vector<double>, std::vector<std::vector<double>>> l_bfgs_core(
             break;
         }
 
-        numerical_gradient_core(eval, x_new, fx_new, opts, grad_new);
+        // Checkpoint Probe -> Full (preservando S, Y e pulando grad_new se rejeitado)
+        if (use_probe && (it + 1) == opts.probe_iter) {
+            if (opts.probe_sec_out) {
+                *opts.probe_sec_out =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            }
+            const double rel_gain = (fx0 > 1e-30 && std::isfinite(fx_new))
+                                        ? ((fx0 - fx_new) / fx0)
+                                        : 0.0;
+            const bool pass =
+                std::isfinite(fx_new) &&
+                (rel_gain >= opts.probe_improve_ratio ||
+                 (opts.probe_auto_pass_fx > 0.0 && fx_new <= opts.probe_auto_pass_fx));
+            if (!pass) {
+                std::swap(x, x_new);
+                fx = fx_new;
+                if (opts.record_history) {
+                    x_store.push_back(x);
+                }
+                break;
+            }
+            if (opts.probe_promoted_out) {
+                *opts.probe_promoted_out = true;
+            }
+        }
+
+        // Ultima iteracao: evita calcular grad_new e atualizar (S, Y) sem uso posterior
+        if (it + 1 >= opts.max_it) {
+            std::swap(x, x_new);
+            fx = fx_new;
+            if (opts.record_history) {
+                x_store.push_back(x);
+            }
+            break;
+        }
+
+        compute_grad(x_new, fx_new, grad_new);
         const double new_grad_norm = std::sqrt(dot(grad_new.data(), grad_new.data(), d));
 
         if (cap > 0 && std::isfinite(new_grad_norm)) {
@@ -414,7 +475,7 @@ std::pair<std::vector<double>, std::vector<std::vector<double>>> l_bfgs_core(
         }
     }
 
-    return {std::move(x), std::move(x_store)};
+    return finish();
 }
 
 } // namespace
@@ -474,7 +535,23 @@ std::pair<std::vector<double>, std::vector<std::vector<double>>> l_bfgs_f64_impl
     auto eval = [fn, ctx](const std::vector<double>& v) -> double {
         return fn(ctx, v);
     };
-    return l_bfgs_core(eval, x0, opts);
+    return l_bfgs_core(eval, nullptr, x0, opts);
+}
+
+std::pair<std::vector<double>, std::vector<std::vector<double>>> l_bfgs_f64_grad_impl(
+    ObjectiveF64 eval_fn,
+    const void* eval_ctx,
+    ValueGradF64 vg_fn,
+    void* vg_ctx,
+    const std::vector<double>& x0,
+    const Options& opts) {
+    auto eval = [eval_fn, eval_ctx](const std::vector<double>& v) -> double {
+        return eval_fn(eval_ctx, v);
+    };
+    auto val_grad = [vg_fn, vg_ctx](const std::vector<double>& v, std::vector<double>& g) -> double {
+        return vg_fn(vg_ctx, v, g);
+    };
+    return l_bfgs_core(eval, val_grad, x0, opts);
 }
 
 std::pair<std::vector<float>, std::vector<std::vector<float>>> l_bfgs_f32_impl(
@@ -498,7 +575,7 @@ std::pair<std::vector<float>, std::vector<std::vector<float>>> l_bfgs_f32_impl(
         return fn(ctx, x_f);
     };
 
-    auto [best_d, hist_d] = l_bfgs_core(eval, std::move(x0_d), f32_opts);
+    auto [best_d, hist_d] = l_bfgs_core(eval, nullptr, std::move(x0_d), f32_opts);
 
     std::vector<float> best_f(best_d.size());
     for (std::size_t i = 0; i < best_d.size(); ++i) {

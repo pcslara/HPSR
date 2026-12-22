@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -68,27 +70,35 @@ struct SRConfig {
     bool enableFMA = true;
     bool verbose = true;
 
+    unsigned int seed = 2026;           // semente deterministica da evolucao
+
     int lbfgsProbeIter = 12;            // iteracoes iniciais de sonda antes de liberar o teto
     int lbfgsTopK = 16;                 // top-K por MSE inicial que recebem teto completo
     double lbfgsSkipFactor = 1e4;       // pula L-BFGS se initialMSE > bestCost * lbfgsSkipFactor
-    double lbfgsImproveRatio = 0.25;    // exige >=7.5% de reducao na sonda para continuar ate lbfgsMaxIter
+    double lbfgsImproveRatio = 0.25;    // exige reducao minima na sonda para continuar ate lbfgsMaxIter
 
-    int numIslands     = 9;                 // numero de subpopulacoes independentes
+    int numIslands = 9;                 // numero de subpopulacoes independentes
     int migrationInterval = 10;         // migra a cada N geracoes
     int migrationCount = 3;             // quantos elites migram por ilha
 
     OptimizerType optimizer = OptimizerType::MIXED_ISLANDS;
-    int bfgsMaxDim = 16; // Acima disso, BFGS Denso faz fallback automatico para L-BFGS
+    int bfgsMaxDim = 16;                // Acima disso, BFGS Denso faz fallback automatico para L-BFGS
 
     double insertMutationProb = 0.25;
 
     bool forbidNestedTranscendentals = true;
-    int islandResetPatience = 45;        // 0 desativa o reset automatico de ilhas
+    int islandResetPatience = 45;       // 0 desativa o reset automatico de ilhas
 
-    int maxIndividualAge = 30;        // 0 desativa aposentadoria por idade
-    bool ageFitnessTournament = true; // torneio Pareto multiobjetivo (fitness, age)
+    int maxIndividualAge = 30;          // 0 desativa aposentadoria por idade
+    bool ageFitnessTournament = true;   // torneio Pareto multiobjetivo (fitness, age)
 
-    
+    // Cache de esqueletos simbolicos (memorizacao de constantes por estrutura canonica)
+    bool enableSkeletonCache = false;
+    int cacheMaxAttempts = 3;           // otimizacoes Full antes de reutilizar (por otimizador)
+    int cacheMaxNodes = 28;             // ignora arvores maiores que isso
+    int cacheMaxConsts = 16;            // ignora arvores com mais constantes que isso
+    std::size_t cacheMaxEntries = 65536;// teto global de entradas (dividido entre shards)
+
     std::function<void(int gen, int maxGen, double bestCost, int nodes, int depth, int nconst, const std::string& expr)> onGeneration = nullptr;
 };
 
@@ -128,6 +138,11 @@ struct SRStats {
     std::uint64_t lbfgsProbePromoted     = 0;
     std::uint64_t lbfgsProbeRejected     = 0;
     std::uint64_t lbfgsFullRuns          = 0;
+
+    // Telemetria do Cache de Esqueletos
+    std::uint64_t cacheHits    = 0;
+    std::uint64_t cacheMisses  = 0;
+    std::uint64_t cacheSkipped = 0;
 };
 
 struct NodeSlot {
@@ -145,9 +160,9 @@ public:
     int nnodes = 0;
     int depth = 0;
     int nconstants = 0;
+    int age = 0;
     bool dirty = true;
     bool costValid = false;
-    int age = 0;
 
     Individual() = default;
     explicit Individual(BaseNode* root);
@@ -242,6 +257,8 @@ public:
                        const std::vector<float>& Y,
                        SRConfig config = {});
 
+    ~SymbolicRegression();
+
     SymbolicRegression(const SymbolicRegression&) = delete;
     SymbolicRegression& operator=(const SymbolicRegression&) = delete;
 
@@ -262,6 +279,8 @@ public:
     const SRStats& stats() const noexcept { return stats_; }
 
 private:
+    struct SkeletonCache;
+
     SRConfig config;
     SRStats stats_;
     std::vector<std::vector<Individual>> islands;
@@ -278,9 +297,10 @@ private:
     std::vector<OpType> allowedBinaryOps_;
     std::vector<OpType> allowedUnaryOps_;
     std::vector<std::string> vars;
-    
+
     std::unordered_map<int, Individual> globalHallOfFame_;
-    
+    std::unique_ptr<SkeletonCache> skeletonCache_;
+
     Individual globalBest_;
     bool hasGlobalBest_ = false;
 
@@ -317,7 +337,11 @@ private:
     void buildSoAFromF64();
     void buildSoAFromF32(const std::vector<std::vector<float>>& Xf, const std::vector<float>& Yf);
 
-    static std::mt19937& threadRng();
+    std::mt19937 globalRng_;
+    std::vector<std::mt19937> islandRngs_;
+    
+    void initRngs();
+
     void parseOperators(const std::vector<std::string>& opStrings);
     void initPopulation();
 

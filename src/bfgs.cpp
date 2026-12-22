@@ -1,8 +1,10 @@
 #include "bfgs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace bfgs {
 
@@ -48,6 +50,13 @@ inline double dot(const double* a, const double* b, std::size_t n) noexcept {
         sum += a[i] * b[i];
     }
     return sum;
+}
+
+inline bool all_finite(const std::vector<double>& v) noexcept {
+    for (double x : v) {
+        if (!std::isfinite(x)) return false;
+    }
+    return true;
 }
 
 inline void set_identity(std::vector<double>& H, std::size_t d, double scale = 1.0) noexcept {
@@ -241,32 +250,57 @@ double backtracking_line_search_core(const EvalFn& eval,
     return 0.0;
 }
 
-template <typename EvalFn>
+template <typename EvalFn, typename ValGradFn>
 std::pair<std::vector<double>, std::vector<std::vector<double>>> bfgs_core(
     const EvalFn& eval,
+    const ValGradFn& val_grad,
     std::vector<double> x,
     const Options& opts) {
+    constexpr bool kHasExactGrad = !std::is_same_v<ValGradFn, std::nullptr_t>;
     const std::size_t d = x.size();
     std::vector<std::vector<double>> x_store;
+
+    if (opts.probe_promoted_out) *opts.probe_promoted_out = false;
+    if (opts.probe_sec_out)      *opts.probe_sec_out = 0.0;
+    if (opts.final_fx_out)       *opts.final_fx_out = std::numeric_limits<double>::quiet_NaN();
 
     if (d == 0 || opts.max_it <= 0) {
         return {std::move(x), std::move(x_store)};
     }
+
+    const bool use_probe = (opts.probe_iter > 0 && opts.probe_iter < opts.max_it);
+    const auto t_start = std::chrono::steady_clock::now();
 
     for (double& v : x) {
         v = quantizeScalar(v, opts.eval_precision);
     }
 
     double fx = eval(x);
-    if (!std::isfinite(fx)) {
+    auto finish = [&]() -> std::pair<std::vector<double>, std::vector<std::vector<double>>> {
+        if (opts.final_fx_out) *opts.final_fx_out = fx;
         return {std::move(x), std::move(x_store)};
+    };
+
+    if (!std::isfinite(fx)) {
+        return finish();
     }
+    const double fx0 = fx;
+
+    auto compute_grad = [&](std::vector<double>& pt, double f_pt, std::vector<double>& g_out) {
+        if constexpr (kHasExactGrad) {
+            const double fg = val_grad(pt, g_out);
+            if (std::isfinite(fg) && g_out.size() == d && all_finite(g_out)) {
+                return;
+            }
+        }
+        numerical_gradient_core(eval, pt, f_pt, opts, g_out);
+    };
 
     std::vector<double> grad(d);
-    numerical_gradient_core(eval, x, fx, opts, grad);
+    compute_grad(x, fx, grad);
     double grad_norm = std::sqrt(dot(grad.data(), grad.data(), d));
     if (!std::isfinite(grad_norm)) {
-        return {std::move(x), std::move(x_store)};
+        return finish();
     }
 
     if (opts.record_history) {
@@ -329,7 +363,43 @@ std::pair<std::vector<double>, std::vector<std::vector<double>>> bfgs_core(
             break;
         }
 
-        numerical_gradient_core(eval, x_new, fx_new, opts, grad_new);
+        // Checkpoint Probe -> Full (antes de pagar o gradiente da proxima iteracao)
+        if (use_probe && (it + 1) == opts.probe_iter) {
+            if (opts.probe_sec_out) {
+                *opts.probe_sec_out =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            }
+            const double rel_gain = (fx0 > 1e-30 && std::isfinite(fx_new))
+                                        ? ((fx0 - fx_new) / fx0)
+                                        : 0.0;
+            const bool pass =
+                std::isfinite(fx_new) &&
+                (rel_gain >= opts.probe_improve_ratio ||
+                 (opts.probe_auto_pass_fx > 0.0 && fx_new <= opts.probe_auto_pass_fx));
+            if (!pass) {
+                std::swap(x, x_new);
+                fx = fx_new;
+                if (opts.record_history) {
+                    x_store.push_back(x);
+                }
+                break;
+            }
+            if (opts.probe_promoted_out) {
+                *opts.probe_promoted_out = true;
+            }
+        }
+
+        // Ultima iteracao: evita calcular grad_new e atualizar H sem uso posterior
+        if (it + 1 >= opts.max_it) {
+            std::swap(x, x_new);
+            fx = fx_new;
+            if (opts.record_history) {
+                x_store.push_back(x);
+            }
+            break;
+        }
+
+        compute_grad(x_new, fx_new, grad_new);
         const double new_grad_norm = std::sqrt(dot(grad_new.data(), grad_new.data(), d));
 
         if (std::isfinite(new_grad_norm)) {
@@ -388,7 +458,7 @@ std::pair<std::vector<double>, std::vector<std::vector<double>>> bfgs_core(
         }
     }
 
-    return {std::move(x), std::move(x_store)};
+    return finish();
 }
 
 } // namespace
@@ -403,7 +473,23 @@ std::pair<std::vector<double>, std::vector<std::vector<double>>> bfgs_f64_impl(
     auto eval = [fn, ctx](const std::vector<double>& v) -> double {
         return fn(ctx, v);
     };
-    return bfgs_core(eval, x0, opts);
+    return bfgs_core(eval, nullptr, x0, opts);
+}
+
+std::pair<std::vector<double>, std::vector<std::vector<double>>> bfgs_f64_grad_impl(
+    ObjectiveF64 eval_fn,
+    const void* eval_ctx,
+    ValueGradF64 vg_fn,
+    void* vg_ctx,
+    const std::vector<double>& x0,
+    const Options& opts) {
+    auto eval = [eval_fn, eval_ctx](const std::vector<double>& v) -> double {
+        return eval_fn(eval_ctx, v);
+    };
+    auto val_grad = [vg_fn, vg_ctx](const std::vector<double>& v, std::vector<double>& g) -> double {
+        return vg_fn(vg_ctx, v, g);
+    };
+    return bfgs_core(eval, val_grad, x0, opts);
 }
 
 std::pair<std::vector<float>, std::vector<std::vector<float>>> bfgs_f32_impl(
@@ -427,7 +513,7 @@ std::pair<std::vector<float>, std::vector<std::vector<float>>> bfgs_f32_impl(
         return fn(ctx, x_f);
     };
 
-    auto [best_d, hist_d] = bfgs_core(eval, std::move(x0_d), f32_opts);
+    auto [best_d, hist_d] = bfgs_core(eval, nullptr, std::move(x0_d), f32_opts);
 
     std::vector<float> best_f(best_d.size());
     for (std::size_t i = 0; i < best_d.size(); ++i) {

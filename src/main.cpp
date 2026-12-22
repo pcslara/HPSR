@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -118,10 +119,29 @@ std::string padLeft(const std::string& s, std::size_t width) {
     return std::string(width - w, ' ') + s;
 }
 
-std::string truncatePlain(const std::string& s, std::size_t maxLen) {
-    if (s.size() <= maxLen) return s;
-    if (maxLen <= 3) return s.substr(0, maxLen);
-    return s.substr(0, maxLen - 3) + "...";
+std::string truncatePlain(const std::string& s, std::size_t maxCols) {
+    if (maxCols == 0) return "";
+    std::size_t cols = 0;
+    for (unsigned char ch : s) {
+        if ((ch & 0xC0) != 0x80) ++cols;
+    }
+    if (cols <= maxCols) return s;
+
+    const bool withEllipsis = maxCols > 3;
+    const std::size_t keepCols = withEllipsis ? (maxCols - 3) : maxCols;
+    std::size_t curCols = 0;
+    std::size_t cutByte = s.size();
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        unsigned char ch = static_cast<unsigned char>(s[i]);
+        if ((ch & 0xC0) != 0x80) {
+            if (curCols == keepCols) {
+                cutByte = i;
+                break;
+            }
+            ++curCols;
+        }
+    }
+    return withEllipsis ? (s.substr(0, cutByte) + "...") : s.substr(0, cutByte);
 }
 
 std::vector<std::string> wrapText(const std::string& text, std::size_t width) {
@@ -203,7 +223,7 @@ std::string joinTokensCompact(const std::vector<std::string>& items, std::size_t
     return truncatePlain(out, maxChars);
 }
 
-std::string defaultHofPathFromCsv(const std::string& csvPath) {
+std::string defaultParetoPathFromCsv(const std::string& csvPath) {
     std::size_t slash = csvPath.find_last_of("/\\");
     std::string base = (slash == std::string::npos) ? csvPath : csvPath.substr(slash + 1);
     std::size_t dot = base.find_last_of('.');
@@ -249,6 +269,18 @@ std::string makeSparkline(const std::vector<double>& logMseHistory, std::size_t 
     }
     out += t.reset();
     return out;
+}
+
+int countLeafs(const BaseNode* node) {
+    if (!node) return 0;
+    if (node->isLeafNode()) return 1;
+    if (auto* bin = dynamic_cast<const BinaryNode*>(node)) {
+        return countLeafs(bin->left) + countLeafs(bin->right);
+    }
+    if (auto* un = dynamic_cast<const UnaryNode*>(node)) {
+        return countLeafs(un->child);
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -548,6 +580,9 @@ SRStats addStats(const SRStats& a, const SRStats& b) {
     s.lbfgsProbePromoted     += b.lbfgsProbePromoted;
     s.lbfgsProbeRejected     += b.lbfgsProbeRejected;
     s.lbfgsFullRuns          += b.lbfgsFullRuns;
+    s.cacheHits              += b.cacheHits;
+    s.cacheMisses            += b.cacheMisses;
+    s.cacheSkipped           += b.cacheSkipped;
     return s;
 }
 
@@ -557,7 +592,7 @@ SRStats addStats(const SRStats& a, const SRStats& b) {
 struct CLIOptions {
     std::string csvPath;
     std::string outputCsvPath;
-    bool autoSaveHof = true;
+    bool autoSavePareto = true;
     double trainRatio = 0.8;
     int targetColIndex = -1;
     std::string targetColName;
@@ -607,60 +642,66 @@ void printHelp(const Theme& t) {
               << "  hpsr <dataset.csv> [options]\n"
               << "  hpsr --csv <dataset.csv> [options]\n\n"
               << t.gold() << t.bold() << "INPUT & OUTPUT (PySR-Compatible Pareto Archive):\n" << t.reset()
-              << "  --csv <path>                         Input CSV/TSV/whitespace file\n"
-              << "  --target <name|index>                Target column (default: last column)\n"
-              << "  --delimiter <char>                   Explicit delimiter (default: auto)\n"
-              << "  --train-ratio <0..1>                 Train split ratio (default: 0.80; 1.0 = no test split)\n"
-              << "  --seed <int>                         Random seed for dataset split (default: 2026)\n"
-              << "  --output-csv, --equation-file <path> Pareto CSV path (default: <dataset>_pareto.csv)\n"
-              << "  --no-save                            Disable automatic Pareto CSV saving\n\n"
+              << "  --csv <path>                            Input CSV/TSV/whitespace file\n"
+              << "  --target <name|index>                   Target column (default: last column)\n"
+              << "  --delimiter <char>                      Explicit delimiter (default: auto)\n"
+              << "  --train-ratio <0..1>                    Train split ratio (default: 0.80; 1.0 = no test split)\n"
+              << "  --seed <int>                            Random seed for dataset split (default: 2026)\n"
+              << "  --output-csv, --equation-file <path>    Pareto CSV path (default: <dataset>_pareto.csv)\n"
+              << "  --no-save                               Disable automatic Pareto CSV saving\n\n"
               << t.leaf() << t.bold() << "OPERATORS (PySR-Compatible):\n" << t.reset()
-              << "  --binary-operators <list>            e.g. \"+,-,*,/,^\" (default: all 5)\n"
-              << "  --unary-operators <list>             e.g. \"sin,cos,exp,log,sqrt,square\" (default: all 12)\n"
-              << "  --ops <list>                         Set all operators in a single list\n\n"
+              << "  --binary-operators <list>               e.g. \"+,-,*,/,^\" (default: all 5)\n"
+              << "  --unary-operators <list>                e.g. \"sin,cos,exp,log,sqrt,square\" (default: all 12)\n"
+              << "  --ops <list>                            Set all operators in a single list\n\n"
               << t.emerald() << t.bold() << "EVOLUTIONARY ENGINE, AGING & ISLANDS:\n" << t.reset()
-              << "  --pop, --population-size <N>         Population size per island (default: 80)\n"
-              << "  --gens, --niterations <N>            Max generations (default: 200)\n"
-              << "  --islands, --populations <N>         Number of islands with Pareto migration (default: 1)\n"
-              << "  --migration-interval <N>             Migrate elites/Pareto every N generations (default: 10)\n"
-              << "  --migration-count <N>                Number of migrants per island (default: 2)\n"
-              << "  --island-reset-patience <N>          Reset stagnant island after N gens (default: 50, 0=off)\n"
-              << "  --max-age <N>                        Retire elites older than N generations (default: 35, 0=off)\n"
+              << "  --pop, --population-size <N>            Population size per island (default: 120)\n"
+              << "  --gens, --niterations <N>               Max generations (default: 250)\n"
+              << "  --islands, --populations <N>            Number of islands with Pareto migration (default: 9)\n"
+              << "  --migration-interval <N>                Migrate elites/Pareto every N generations (default: 10)\n"
+              << "  --migration-count <N>                   Number of migrants per island (default: 3)\n"
+              << "  --island-reset-patience <N>             Reset stagnant island after N gens (default: 45, 0=off)\n"
+              << "  --max-age <N>                           Retire elites older than N generations (default: 30, 0=off)\n"
               << "  --age-tournament / --no-age-tournament  Use AFPO (fitness, age) Pareto tournament (default: on)\n"
-              << "  --restarts <N>                       Independent full restarts (default: 1)\n"
-              << "  --elitism <N>                        Elitism count per island (default: 3)\n"
-              << "  --tournament <N>                     Tournament size (default: 3)\n"
-              << "  --min-init-depth <N>                 Min initial tree depth (default: 1)\n"
-              << "  --max-init-depth <N>                 Max initial tree depth (default: 4)\n"
-              << "  --max-depth, --maxdepth <N>          Max tree depth (default: 8)\n"
-              << "  --mutation-rate <f>                  Mutation rate (default: 0.25)\n"
-              << "  --hoist-prob <f>                     Hoist mutation probability (default: 0.25)\n"
-              << "  --insert-prob <f>                    Insert/wrap mutation probability (default: 0.20)\n"
-              << "  --subtree-prob <f>                   Subtree mutation probability (default: 0.25)\n"
-              << "  --immigrant-rate <f>                 Immigrant fraction per generation (default: 0.10)\n"
-              << "  --allow-nested-transcendentals       Allow nested sin/cos/tanh or exp/log (default: forbidden)\n"
-              << "  --parsimony <f>                      BIC complexity penalty weight (default: 2.0)\n"
-              << "  --target-cost <f>                    Early-stop target MSE (default: 1e-8)\n"
-              << "  --patience <N>                       Global early stop after N gens without BIC gain (default: 0)\n\n"
-              << t.gold() << t.bold() << "CONSTANT OPTIMIZATION (L-BFGS / BFGS / NELDER-MEAD / MIXED):\n" << t.reset()
-              << "  --optimizer <mode>                   lbfgs | bfgs | nelder-mead | mixed (default: lbfgs)\n"
-              << "  --lbfgs-iter <N>                     Max optimizer iterations per candidate (default: 50)\n"
-              << "  --lbfgs-history <N>                  L-BFGS curvature history size (default: 10)\n"
-              << "  --lbfgs-probe <N>                    Initial probe iterations (default: 12)\n"
-              << "  --lbfgs-topk <N>                     Top-K candidates per island receiving full budget (default: 16)\n"
-              << "  --lbfgs-skip-factor <f>              Skip factor threshold vs island best MSE (default: 1e4)\n"
-              << "  --lbfgs-improve-ratio <f>            Min probe reduction ratio for promotion (default: 0.075)\n"
-              << "  --bfgs-max-dim <int>                 Max constants for dense BFGS before L-BFGS fallback (default: 16)\n\n"
+              << "  --restarts <N>                          Independent full restarts (default: 1)\n"
+              << "  --elitism <N>                           Elitism count per island (default: 3)\n"
+              << "  --tournament <N>                        Tournament size (default: 3)\n"
+              << "  --min-init-depth <N>                    Min initial tree depth (default: 1)\n"
+              << "  --max-init-depth <N>                    Max initial tree depth (default: 4)\n"
+              << "  --max-depth, --maxdepth <N>             Max tree depth (default: 8)\n"
+              << "  --mutation-rate <f>                     Mutation rate (default: 0.25)\n"
+              << "  --hoist-prob <f>                        Hoist mutation probability (default: 0.25)\n"
+              << "  --insert-prob <f>                       Insert/wrap mutation probability (default: 0.25)\n"
+              << "  --subtree-prob <f>                      Subtree mutation probability (default: 0.25)\n"
+              << "  --immigrant-rate <f>                    Immigrant fraction per generation (default: 0.10)\n"
+              << "  --allow-nested-transcendentals          Allow nested sin/cos/tanh or exp/log (default: forbidden)\n"
+              << "  --forbid-nested-transcendentals         Forbid nested sin/cos/tanh or exp/log (default)\n"
+              << "  --parsimony <f>                         BIC complexity penalty weight (default: 2.0)\n"
+              << "  --target-cost <f>                       Early-stop target MSE (default: 1e-8)\n"
+              << "  --patience <N>                          Global early stop after N gens without BIC gain (default: 0)\n\n"
+              << t.gold() << t.bold() << "CONSTANT OPTIMIZATION & SKELETON CACHE:\n" << t.reset()
+              << "  --optimizer <mode>                      lbfgs | bfgs | nelder-mead | mixed (default: mixed)\n"
+              << "  --lbfgs-iter <N>                        Max optimizer iterations per candidate (default: 40)\n"
+              << "  --lbfgs-history <N>                     L-BFGS curvature history size (default: 10)\n"
+              << "  --lbfgs-probe <N>                       Initial probe iterations (default: 12)\n"
+              << "  --lbfgs-topk <N>                        Top-K candidates per island going direct to Full (default: 16)\n"
+              << "  --lbfgs-skip-factor <f>                 Skip factor threshold vs island best MSE (default: 1e4)\n"
+              << "  --lbfgs-improve-ratio <f>               Min probe reduction ratio for promotion (default: 0.25)\n"
+              << "  --bfgs-max-dim <int>                    Max constants for dense BFGS before L-BFGS fallback (default: 16)\n"
+              << "  --skeleton-cache / --no-skeleton-cache  Enable/disable canonical skeleton cache (default: on)\n"
+              << "  --cache-attempts <N>                    Full runs before reusing skeleton per optimizer (default: 3)\n"
+              << "  --cache-max-nodes <N>                   Max AST nodes eligible for cache (default: 28)\n"
+              << "  --cache-max-consts <N>                  Max constants eligible for cache (default: 16)\n"
+              << "  --cache-max-entries <N>                 Global max cached skeletons across shards (default: 65536)\n\n"
               << t.leaf() << t.bold() << "HARDWARE, JIT & PRECISION:\n" << t.reset()
-              << "  --jit / --no-jit                     Enable or disable JIT compilation (default: --jit)\n"
-              << "  --precision <f64|f32|mixed>          Evaluation precision (default: f64)\n"
-              << "  --fma / --no-fma                     Enable or disable FMA instructions (default: --fma)\n"
-              << "  --threads, --procs <N>               OpenMP thread count (default: auto)\n\n"
+              << "  --jit / --no-jit                        Enable or disable JIT compilation (default: --jit)\n"
+              << "  --precision <f64|f32|mixed>             Evaluation precision (default: f64)\n"
+              << "  --fma / --no-fma                        Enable or disable FMA instructions (default: --fma)\n"
+              << "  --threads, --procs <N>                  OpenMP thread count (default: auto)\n\n"
               << t.ocean() << t.bold() << "DISPLAY:\n" << t.reset()
-              << "  --engine-verbose                     Show internal SymbolicRegression logs (disables TUI)\n"
-              << "  --no-color                           Disable ANSI colors\n"
-              << "  --quiet                              Minimal output (champion equation only)\n"
-              << "  -h, --help                           Show this help message\n\n";
+              << "  --engine-verbose                        Show internal SymbolicRegression logs (disables TUI)\n"
+              << "  --no-color                              Disable ANSI colors\n"
+              << "  --quiet                                 Minimal output (champion equation only)\n"
+              << "  -h, --help                              Show this help message\n\n";
 }
 
 bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
@@ -681,9 +722,9 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
             opt.csvPath = requireVal(i, a);
         } else if (a == "--output-csv" || a == "--equation-file") {
             opt.outputCsvPath = requireVal(i, a);
-            opt.autoSaveHof = true;
+            opt.autoSavePareto = true;
         } else if (a == "--no-save") {
-            opt.autoSaveHof = false;
+            opt.autoSavePareto = false;
         } else if (a == "--target") {
             std::string val = requireVal(i, a);
             char* endPtr = nullptr;
@@ -766,6 +807,19 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
             opt.sr.forbidNestedTranscendentals = false;
         } else if (a == "--forbid-nested-transcendentals") {
             opt.sr.forbidNestedTranscendentals = true;
+        } else if (a == "--skeleton-cache") {
+            opt.sr.enableSkeletonCache = true;
+        } else if (a == "--no-skeleton-cache") {
+            opt.sr.enableSkeletonCache = false;
+        } else if (a == "--cache-attempts") {
+            opt.sr.cacheMaxAttempts = std::max(1, std::stoi(requireVal(i, a)));
+        } else if (a == "--cache-max-nodes") {
+            opt.sr.cacheMaxNodes = std::max(1, std::stoi(requireVal(i, a)));
+        } else if (a == "--cache-max-consts") {
+            opt.sr.cacheMaxConsts = std::max(1, std::stoi(requireVal(i, a)));
+        } else if (a == "--cache-max-entries") {
+            opt.sr.cacheMaxEntries =
+                static_cast<std::size_t>(std::max<long long>(1, std::stoll(requireVal(i, a))));
         } else if (a == "--optimizer") {
             std::string mode = requireVal(i, a);
             std::transform(mode.begin(), mode.end(), mode.begin(),
@@ -827,8 +881,8 @@ bool parseArgs(int argc, char** argv, CLIOptions& opt, bool& showHelp) {
         opt.unaryOps.clear();
     }
 
-    if (opt.autoSaveHof && opt.outputCsvPath.empty() && !opt.csvPath.empty()) {
-        opt.outputCsvPath = defaultHofPathFromCsv(opt.csvPath);
+    if (opt.autoSavePareto && opt.outputCsvPath.empty() && !opt.csvPath.empty()) {
+        opt.outputCsvPath = defaultParetoPathFromCsv(opt.csvPath);
     }
 
     return !opt.csvPath.empty();
@@ -880,8 +934,16 @@ void exportParetoCSV(const std::string& path,
             << std::fixed << std::setprecision(3) << c.wallSec << "\n";
     }
     out.flush();
+    const bool writeOk = out.good();
     out.close();
-    std::rename(tmpPath.c_str(), path.c_str());
+    if (!writeOk || out.fail()) {
+        std::remove(tmpPath.c_str());
+        throw std::runtime_error("Failed while writing Pareto CSV: " + path);
+    }
+    if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        throw std::runtime_error("Failed to finalize Pareto CSV: " + path);
+    }
 }
 
 // ============================================================================
@@ -931,7 +993,7 @@ void renderDashboard(const Theme& t,
         << t.ocean() << backend << " · " << prec << " · " << activeThreads << "T" << t.reset() << clrEOL << "\n"
         << "  " << t.forest() << repeatStr("━", kBoxWidth) << t.reset() << clrEOL << "\n";
 
-    // 2. Compact Parameter Strip (All Key Parameters in 3 Fixed-Width Lines)
+    // 2. Compact Parameter Strip (3 Fixed-Width Lines)
     int splitTrainPct = static_cast<int>(std::round(opt.trainRatio * 100.0));
     std::string splitTag = hasTest
         ? (std::to_string(splitTrainPct) + "/" + std::to_string(100 - splitTrainPct))
@@ -951,7 +1013,7 @@ void renderDashboard(const Theme& t,
     out << "  " << t.normal() << truncatePlain(pLine1.str(), kBoxWidth) << t.reset() << clrEOL << "\n";
 
     std::ostringstream pLine2;
-    pLine2 << "Opt: " << optimizerName(opt.sr.optimizer) << " " << opt.sr.lbfgsMaxIter << "it"
+    pLine2 << "Opt: " << optimizerShortTag(opt.sr.optimizer) << " " << opt.sr.lbfgsMaxIter << "it"
            << " (probe=" << opt.sr.lbfgsProbeIter << "@" << fmtCompactFloat(opt.sr.lbfgsImproveRatio * 100.0) << "%"
            << ", topK=" << opt.sr.lbfgsTopK;
     if (opt.sr.optimizer == OptimizerType::LBFGS || opt.sr.optimizer == OptimizerType::MIXED_ISLANDS) {
@@ -962,7 +1024,15 @@ void renderDashboard(const Theme& t,
     }
     pLine2 << ", skip=" << fmtCompactFloat(opt.sr.lbfgsSkipFactor) << ")"
            << " │ Pars: " << fmtFix(opt.sr.parsimonyWeight, 1)
-           << " │ Target: " << fmtCompactFloat(opt.sr.targetCost);
+           << " │ Target: " << fmtCompactFloat(opt.sr.targetCost)
+           << " │ Cache: ";
+    if (opt.sr.enableSkeletonCache) {
+        pLine2 << "on(k=" << opt.sr.cacheMaxAttempts
+               << ",<=" << opt.sr.cacheMaxNodes << "n"
+               << ",<=" << opt.sr.cacheMaxConsts << "c)";
+    } else {
+        pLine2 << "off";
+    }
     out << "  " << t.ocean() << truncatePlain(pLine2.str(), kBoxWidth) << t.reset() << clrEOL << "\n";
 
     std::string opsStr = "[" + joinTokensCompact(opt.binaryOps, 24) + "] + [" + joinTokensCompact(opt.unaryOps, 34) + "]";
@@ -994,10 +1064,10 @@ void renderDashboard(const Theme& t,
         << t.normal() << " │ " << t.gold() << fmtFix(st.elapsedTotalSec, 1) << "s"
         << t.normal() << " (ETA " << fmtFix(etaSec, 1) << "s)";
     if (!opt.outputCsvPath.empty()) {
-        std::string hofShort = opt.outputCsvPath.size() > 24
+        std::string paretoShort = opt.outputCsvPath.size() > 24
             ? "..." + opt.outputCsvPath.substr(opt.outputCsvPath.size() - 21)
             : opt.outputCsvPath;
-        out << t.normal() << " │ Pareto: " << t.leaf() << hofShort;
+        out << t.normal() << " │ Pareto: " << t.leaf() << paretoShort;
     }
     out << t.reset() << clrEOL << "\n";
 
@@ -1057,23 +1127,23 @@ void renderDashboard(const Theme& t,
     out << "  " << t.gold() << t.bold() << "▸ LIVE PARETO FRONT (NON-DOMINATED ARCHIVE)" << t.reset() << clrEOL << "\n"
         << "  " << t.forest() << repeatStr("─", kBoxWidth) << t.reset() << clrEOL << "\n";
 
-    std::string hofHdr =
+    std::string paretoHdr =
         "  " + padLeft("Nodes", 5) + " │ " +
         padLeft("Score", 7) + " │ " +
         padLeft("Train MSE", 10) + " │ " + padLeft("Train R2", 8);
-    if (hasTest) hofHdr += " │ " + padLeft("Test R2", 8);
-    hofHdr += " │ Expression";
-    out << t.bold() << t.white() << hofHdr << t.reset() << clrEOL << "\n";
+    if (hasTest) paretoHdr += " │ " + padLeft("Test R2", 8);
+    paretoHdr += " │ Expression";
+    out << t.bold() << t.white() << paretoHdr << t.reset() << clrEOL << "\n";
 
-    const std::size_t fixedCols = hasTest ? 52 : 41;
+    const std::size_t fixedCols = hasTest ? 53 : 42;
     const std::size_t exprWidth = (kBoxWidth > fixedCols) ? (kBoxWidth - fixedCols) : 40;
 
-    std::size_t maxHofRows = st.finished ? st.pareto.size() : std::min<std::size_t>(st.pareto.size(), 8);
-    std::size_t startHof = (st.pareto.size() > maxHofRows) ? (st.pareto.size() - maxHofRows) : 0;
+    std::size_t maxParetoRows = st.finished ? st.pareto.size() : std::min<std::size_t>(st.pareto.size(), 8);
+    std::size_t startPareto = (st.pareto.size() > maxParetoRows) ? (st.pareto.size() - maxParetoRows) : 0;
     if (st.pareto.empty()) {
         out << "  " << t.dim() << "(waiting for first generation...)" << t.reset() << clrEOL << "\n";
     } else {
-        for (std::size_t i = startHof; i < st.pareto.size(); ++i) {
+        for (std::size_t i = startPareto; i < st.pareto.size(); ++i) {
             const auto& c = st.pareto[i];
             std::string scoreStr = (i == 0) ? "  0.000" : fmtFix(c.pysrScore, 3);
             out << "  " << t.gold() << padLeft(std::to_string(c.nodes), 5) << t.reset()
@@ -1099,7 +1169,7 @@ void renderDashboard(const Theme& t,
     out << "  " << t.gold() << t.bold() << "▸ LIVE ENGINE & " << optimizerName(opt.sr.optimizer) << " TELEMETRY" << t.reset() << clrEOL << "\n"
         << "  " << t.forest() << repeatStr("─", kBoxWidth) << t.reset() << clrEOL << "\n";
 
-    const std::size_t extraMaxW = (kBoxWidth > 49) ? (kBoxWidth - 49) : 30;
+    const std::size_t extraMaxW = (kBoxWidth > 54) ? (kBoxWidth - 54) : 30;
     auto barRow = [&](const std::string& label, double val, double denom, const std::string& col, const std::string& extra) {
         double pct = (val / denom) * 100.0;
         out << "  " << t.white() << padRight(label, 14) << t.reset()
@@ -1129,8 +1199,29 @@ void renderDashboard(const Theme& t,
                 << " │ Kernel Evals: " << formatIntWithCommas(s.kernelEvaluations)
                 << " (" << formatRate(evalRate) << ", ~" << fmtFix(kernWallEst, 2) << "s)";
 
+    std::ostringstream cacheStats;
+    if (opt.sr.enableSkeletonCache) {
+        const std::uint64_t lookups = s.cacheHits + s.cacheMisses;
+        const double hitPct = lookups
+            ? (100.0 * static_cast<double>(s.cacheHits) / static_cast<double>(lookups))
+            : 0.0;
+        cacheStats << "Skel Cache: " << formatIntWithCommas(s.cacheHits) << " hits / "
+                   << formatIntWithCommas(s.cacheMisses) << " miss"
+                   << " (" << fmtFix(hitPct, 1) << "% hit)"
+                   << " │ Skipped: " << formatIntWithCommas(s.cacheSkipped)
+                   << " │ Limits: k=" << opt.sr.cacheMaxAttempts
+                   << ", <=" << opt.sr.cacheMaxNodes << "n"
+                   << ", <=" << opt.sr.cacheMaxConsts << "c"
+                   << ", max=" << formatIntWithCommas(static_cast<std::uint64_t>(opt.sr.cacheMaxEntries));
+    } else {
+        cacheStats << "Skel Cache: disabled";
+    }
+
     out << "  " << t.forest() << repeatStr("─", kBoxWidth) << t.reset() << clrEOL << "\n"
         << "  " << t.normal() << truncatePlain(footerStats.str(), kBoxWidth)
+        << t.reset() << clrEOL << "\n"
+        << "  " << (opt.sr.enableSkeletonCache ? t.emerald() : t.dim())
+        << truncatePlain(cacheStats.str(), kBoxWidth)
         << t.reset() << clrEOL << "\n";
 
     if (useFullScreen) {
@@ -1169,6 +1260,7 @@ int main(int argc, char** argv) {
         const bool hasTest = !ds.X_test.empty();
         const double nTrainD = static_cast<double>(ds.X_train.size());
         const double logNTrain = std::log(std::max(nTrainD, 2.0));
+        const double absTieTol = std::max(1e-15, ds.trainVarY * 1e-12);
 
         std::vector<std::string> allOps = opt.binaryOps;
         allOps.insert(allOps.end(), opt.unaryOps.begin(), opt.unaryOps.end());
@@ -1184,6 +1276,25 @@ int main(int argc, char** argv) {
             std::cout << "\033[2J\033[H" << std::flush;
             renderDashboard(t, ds, opt, activeThreads, hasTest, live, true);
         }
+
+        auto scoreOf = [&](const CandidateResult& c) {
+            return (hasTest && std::isfinite(c.test.mse)) ? c.test.mse : c.train.mse;
+        };
+
+        auto isBetterOverall = [&](const CandidateResult& cand,
+                                   const CandidateResult& cur,
+                                   double simplerSlack) {
+            const double sNew = scoreOf(cand);
+            const double sCur = scoreOf(cur);
+            if (!std::isfinite(sNew)) return false;
+            if (!std::isfinite(sCur)) return true;
+            if (cand.nodes == cur.nodes) return sNew < sCur;
+            if (cand.nodes < cur.nodes) {
+                return sNew <= std::max(sCur * simplerSlack, absTieTol);
+            }
+            if (sCur <= absTieTol) return false;
+            return sNew < sCur * 0.995;
+        };
 
         auto rebuildPareto = [&]() {
             live.pareto.clear();
@@ -1209,24 +1320,39 @@ int main(int argc, char** argv) {
                                    int nodes, int depth, int nconst,
                                    double wallSec, const std::string& expr,
                                    const BaseNode* astNode) -> bool {
+            double candTrainMse = bestCost;
+            Metrics trainM;
+            bool evaluatedAst = false;
+
+            if (astNode) {
+                trainM = evaluateMetrics(astNode, ds.X_train, ds.y_train);
+                candTrainMse = trainM.mse;
+                evaluatedAst = true;
+            }
+
             auto it = bestByNodes.find(nodes);
+            const bool missingTestOnPrev =
+                hasTest && it != bestByNodes.end() &&
+                !std::isfinite(it->second.test.mse) && evaluatedAst &&
+                candTrainMse <= it->second.train.mse * 1.0001;
             const bool improvesNodeBucket =
                 (it == bestByNodes.end()) ||
-                (bestCost < it->second.train.mse) ||
-                (hasTest && !std::isfinite(it->second.test.mse) && astNode != nullptr);
+                (candTrainMse < it->second.train.mse) ||
+                missingTestOnPrev;
             if (!improvesNodeBucket) return false;
 
             CandidateResult cand;
             cand.runId = runId;
             cand.genFound = genFound;
             cand.nodes = nodes;
+            cand.leafs = astNode ? countLeafs(astNode) : std::max(1, (nodes + 1) / 2);
             cand.depth = depth;
             cand.nconstants = nconst;
             cand.wallSec = wallSec;
             cand.expr = expr;
 
-            if (astNode) {
-                cand.train = evaluateMetrics(astNode, ds.X_train, ds.y_train);
+            if (evaluatedAst) {
+                cand.train = trainM;
                 if (hasTest) cand.test = evaluateMetrics(astNode, ds.X_test, ds.y_test);
             } else {
                 cand.train.mse = bestCost;
@@ -1238,17 +1364,13 @@ int main(int argc, char** argv) {
 
             if (std::isfinite(cand.train.mse)) {
                 const double mseSafe = std::max(cand.train.mse, 1e-16);
-                const double approxLeafs = std::max(1.0, static_cast<double>((nodes + 1) / 2));
                 cand.bic = nTrainD * std::log(mseSafe)
-                         + opt.sr.parsimonyWeight * approxLeafs * logNTrain;
+                         + opt.sr.parsimonyWeight * static_cast<double>(cand.leafs) * logNTrain;
             }
 
             bestByNodes[nodes] = cand;
 
-            auto scoreOf = [&](const CandidateResult& c) {
-                return (hasTest && std::isfinite(c.test.mse)) ? c.test.mse : c.train.mse;
-            };
-            if (!live.hasGlobalBest || scoreOf(cand) < scoreOf(live.globalBest)) {
+            if (!live.hasGlobalBest || isBetterOverall(cand, live.globalBest, 1.01)) {
                 live.globalBest = cand;
                 live.hasGlobalBest = true;
             }
@@ -1261,6 +1383,7 @@ int main(int argc, char** argv) {
             auto tLastGen = tRunStart;
             SRStats prevStats{};
             SRConfig runCfg = opt.sr;
+            runCfg.seed = opt.seed + static_cast<unsigned int>(run - 1) * 1000003u;
             SymbolicRegression* srPtr = nullptr;
 
             live.currentRun = run;
@@ -1281,7 +1404,15 @@ int main(int argc, char** argv) {
                     live.logMseHistory.push_back(std::log10(bestCost));
                 }
 
-                const BaseNode* curAst = srPtr ? srPtr->bestIndividual().ast : nullptr;
+                // Garante que a AST avaliada corresponde ao globalBest_ emitido por sr.cpp
+                const BaseNode* curAst = nullptr;
+                if (srPtr) {
+                    const BaseNode* activeBest = srPtr->bestIndividual().ast;
+                    if (activeBest && activeBest->getString() == expr) {
+                        curAst = activeBest;
+                    }
+                }
+
                 const bool paretoUpdated = recordCandidate(
                     run, gen, bestCost, nodes, depth, nconst,
                     totalElapsed, expr, curAst);
@@ -1350,16 +1481,7 @@ int main(int argc, char** argv) {
                                + opt.sr.parsimonyWeight * static_cast<double>(bestInd.nleafs) * logNTrain;
             }
 
-            auto scoreOf = [&](const CandidateResult& c) {
-                return (hasTest && std::isfinite(c.test.mse)) ? c.test.mse : c.train.mse;
-            };
-            const double prunedScore = scoreOf(prunedCand);
-            const double prevScore = scoreOf(live.globalBest);
-            const bool sameAccuracyFewerNodes =
-                (prunedCand.nodes < live.globalBest.nodes) &&
-                (prunedScore <= std::max(prevScore * 1.05, 1e-12));
-
-            if (!live.hasGlobalBest || prunedScore < prevScore || sameAccuracyFewerNodes) {
+            if (!live.hasGlobalBest || isBetterOverall(prunedCand, live.globalBest, 1.05)) {
                 live.globalBest = prunedCand;
                 live.hasGlobalBest = true;
             }

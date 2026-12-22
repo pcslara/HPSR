@@ -1,17 +1,23 @@
 #include "sr.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
 #include <omp.h>
+#include <cstdlib>
 
+#include "tape_grad.h"
 #include "lbfgs.h"
 #include "bfgs.h"
 #include "nelder_mead.h"
@@ -39,6 +45,9 @@ struct LbfgsDetailedBreakdown {
     std::uint64_t jitCompiles       = 0;
     std::uint64_t kernelEvals       = 0;
     std::uint64_t lbfgsCalls        = 0;
+    std::uint64_t cacheHits         = 0;
+    std::uint64_t cacheMisses       = 0;
+    std::uint64_t cacheSkipped      = 0;
 };
 
 LbfgsDetailedBreakdown g_lastLbfgsBreakdown;
@@ -50,7 +59,187 @@ inline void toFloatCoeffs(const std::vector<double>& src, std::vector<float>& ds
     }
 }
 
+inline std::uint8_t optimizerBit(OptimizerType opt) noexcept {
+    return static_cast<std::uint8_t>(1u << static_cast<unsigned>(opt));
+}
+
+// Gera chave canonica (toda constante vira "C") e coleta:
+//  - outSlots: ponteiros para ConstantNode::value na ordem canonica
+//  - outDfsOrder: indices originais 0..nconstants-1 (ordem DFS esquerda->direita,
+//                 identica a Individual::getConstants()/setConstants())
+bool canonicalizeSkeleton(BaseNode* node,
+                          std::string& outKey,
+                          std::vector<double*>& outSlots,
+                          std::vector<std::size_t>& outDfsOrder,
+                          std::size_t& dfsCursor,
+                          int& nodeCount,
+                          int maxNodes) {
+    if (!node) return false;
+    if (++nodeCount > maxNodes) return false;
+
+    if (auto* c = dynamic_cast<ConstantNode*>(node)) {
+        outKey = "C";
+        outSlots.push_back(&c->value);
+        outDfsOrder.push_back(dfsCursor++);
+        return true;
+    }
+    if (auto* v = dynamic_cast<VariableNode*>(node)) {
+        outKey = "v" + std::to_string(v->id);
+        return true;
+    }
+    if (auto* u = dynamic_cast<UnaryNode*>(node)) {
+        std::string subKey;
+        if (!canonicalizeSkeleton(u->child, subKey, outSlots, outDfsOrder, dfsCursor, nodeCount, maxNodes)) {
+            return false;
+        }
+        outKey = u->getIdentifier();
+        outKey.push_back('(');
+        outKey += subKey;
+        outKey.push_back(')');
+        return true;
+    }
+    if (auto* b = dynamic_cast<BinaryNode*>(node)) {
+        // Visita left -> right antes de reordenar para manter dfsCursor identico a getConstants()
+        std::string lKey, rKey;
+        std::vector<double*> lSlots, rSlots;
+        std::vector<std::size_t> lOrder, rOrder;
+        if (!canonicalizeSkeleton(b->left, lKey, lSlots, lOrder, dfsCursor, nodeCount, maxNodes)) {
+            return false;
+        }
+        if (!canonicalizeSkeleton(b->right, rKey, rSlots, rOrder, dfsCursor, nodeCount, maxNodes)) {
+            return false;
+        }
+
+        const std::string op = b->getIdentifier();
+        if ((op == "+" || op == "*") && lKey > rKey) {
+            std::swap(lKey, rKey);
+            std::swap(lSlots, rSlots);
+            std::swap(lOrder, rOrder);
+        }
+
+        outKey = op;
+        outKey.push_back('(');
+        outKey += lKey;
+        outKey.push_back(',');
+        outKey += rKey;
+        outKey.push_back(')');
+
+        outSlots.insert(outSlots.end(), lSlots.begin(), lSlots.end());
+        outSlots.insert(outSlots.end(), rSlots.begin(), rSlots.end());
+        outDfsOrder.insert(outDfsOrder.end(), lOrder.begin(), lOrder.end());
+        outDfsOrder.insert(outDfsOrder.end(), rOrder.begin(), rOrder.end());
+        return true;
+    }
+    return false;
+}
+
 } // namespace
+
+// =============================================================================
+// SymbolicRegression::SkeletonCache (32 shards thread-safe)
+// =============================================================================
+struct SymbolicRegression::SkeletonCache {
+    static constexpr std::size_t kShards = 32;
+
+    struct Entry {
+        double bestMse = std::numeric_limits<double>::infinity();
+        std::vector<double> bestConsts;
+        int attempts = 0;
+        std::uint8_t triedOptMask = 0;
+    };
+
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<std::string, Entry> entries;
+    };
+
+    std::array<Shard, kShards> shards;
+    int maxAttempts = 3;
+    std::size_t maxEntriesPerShard = 2048;
+
+    static std::size_t shardIndex(const std::string& key) noexcept {
+        return std::hash<std::string>{}(key) & (kShards - 1);
+    }
+
+    void reset(int maxAtt, std::size_t maxEntriesTotal) {
+        maxAttempts = std::max(1, maxAtt);
+        maxEntriesPerShard = std::max<std::size_t>(1, (maxEntriesTotal + kShards - 1) / kShards);
+        for (auto& s : shards) {
+            std::lock_guard<std::mutex> lock(s.mu);
+            s.entries.clear();
+        }
+    }
+
+    bool tryLookupAndApply(const std::string& key,
+                           std::uint8_t optBit,
+                           double targetCost,
+                           const std::vector<double*>& slots,
+                           double& outMse) {
+        Shard& s = shards[shardIndex(key)];
+        std::lock_guard<std::mutex> lock(s.mu);
+        auto it = s.entries.find(key);
+        if (it == s.entries.end()) return false;
+
+        const Entry& e = it->second;
+        if (!std::isfinite(e.bestMse) || e.bestConsts.size() != slots.size()) {
+            return false;
+        }
+
+        const bool alreadySolved = (e.bestMse <= targetCost);
+        const bool budgetExhausted = (e.attempts >= maxAttempts) && ((e.triedOptMask & optBit) != 0);
+        if (!alreadySolved && !budgetExhausted) {
+            return false;
+        }
+
+        for (std::size_t k = 0; k < slots.size(); ++k) {
+            *slots[k] = e.bestConsts[k];
+        }
+        outMse = e.bestMse;
+        return true;
+    }
+
+    void recordFull(const std::string& key,
+                    std::uint8_t optBit,
+                    double mse,
+                    const std::vector<double>* coeffs,
+                    const std::vector<std::size_t>& dfsOrder) {
+        // Permuta para a ordem canonica e valida finitude fora do lock
+        std::vector<double> canonVals;
+        bool hasValidData = (coeffs != nullptr) &&
+                            std::isfinite(mse) &&
+                            !dfsOrder.empty() &&
+                            (coeffs->size() == dfsOrder.size());
+        if (hasValidData) {
+            canonVals.resize(dfsOrder.size());
+            for (std::size_t k = 0; k < dfsOrder.size(); ++k) {
+                const std::size_t srcIdx = dfsOrder[k];
+                if (srcIdx >= coeffs->size() || !std::isfinite((*coeffs)[srcIdx])) {
+                    hasValidData = false;
+                    break;
+                }
+                canonVals[k] = (*coeffs)[srcIdx];
+            }
+        }
+
+        Shard& s = shards[shardIndex(key)];
+        std::lock_guard<std::mutex> lock(s.mu);
+        auto it = s.entries.find(key);
+        if (it == s.entries.end()) {
+            if (s.entries.size() >= maxEntriesPerShard) {
+                return;
+            }
+            it = s.entries.emplace(key, Entry{}).first;
+        }
+
+        Entry& e = it->second;
+        ++e.attempts;
+        e.triedOptMask |= optBit;
+        if (hasValidData && mse < e.bestMse) {
+            e.bestMse = mse;
+            e.bestConsts = std::move(canonVals);
+        }
+    }
+};
 
 // =============================================================================
 // Individual
@@ -676,7 +865,8 @@ bool Individual::tryFactorCommonInAdd(std::vector<LinearTerm>& terms, BaseNode*&
     std::string bestKey;
     int bestCount = 1;
     for (const auto& kv : freq) {
-        if (kv.second > bestCount) {
+        if (kv.second > bestCount ||
+            (kv.second == bestCount && (bestKey.empty() || kv.first < bestKey))) {
             bestCount = kv.second;
             bestKey = kv.first;
         }
@@ -1250,6 +1440,8 @@ int Individual::collectSlotsRecursive(BaseNode*& node, int currDepth, std::vecto
 // SymbolicRegression
 // =============================================================================
 
+SymbolicRegression::~SymbolicRegression() = default;
+
 SymbolicRegression::SymbolicRegression(const std::vector<std::string>& vars,
                                        const std::vector<std::string>& allowedOpStrings,
                                        std::vector<std::vector<double>> X,
@@ -1312,6 +1504,11 @@ void SymbolicRegression::initCommon(const std::vector<std::string>& allowedOpStr
     config.maxInitDepth = std::max(config.minInitDepth, config.maxInitDepth);
     config.maxTreeDepth = std::max(config.maxInitDepth, config.maxTreeDepth);
     config.maxIndividualAge = std::max(0, config.maxIndividualAge);
+    config.cacheMaxAttempts = std::max(1, config.cacheMaxAttempts);
+    config.cacheMaxNodes = std::max(1, config.cacheMaxNodes);
+    config.cacheMaxConsts = std::max(1, config.cacheMaxConsts);
+
+    skeletonCache_ = std::make_unique<SkeletonCache>();
 
     if (config.useJIT) {
         (void)JIT::cpuSupportsAVX2FMA();
@@ -1321,9 +1518,10 @@ void SymbolicRegression::initCommon(const std::vector<std::string>& allowedOpStr
             (void)JIT::threadArena();
         }
     }
-
+    initRngs();
     parseOperators(allowedOpStrings);
     initPopulation();
+    
 }
 
 void SymbolicRegression::buildSoAFromF64() {
@@ -1395,18 +1593,24 @@ void SymbolicRegression::buildSoAFromF32(const std::vector<std::vector<float>>& 
     }
 }
 
-std::mt19937& SymbolicRegression::threadRng() {
-    thread_local std::mt19937 rng([] {
-        std::random_device rd;
-        std::seed_seq seq{
-            rd(), rd(),
-            static_cast<unsigned int>(omp_get_thread_num()),
-            static_cast<unsigned int>(
-                std::chrono::steady_clock::now().time_since_epoch().count())
+void SymbolicRegression::initRngs() {
+    std::seed_seq globalSeq{
+        config.seed,
+        0xA5A5A5A5u,
+        static_cast<unsigned int>(config.numIslands)
+    };
+    globalRng_.seed(globalSeq);
+
+    islandRngs_.clear();
+    islandRngs_.reserve(static_cast<std::size_t>(config.numIslands));
+    for (int isl = 0; isl < config.numIslands; ++isl) {
+        std::seed_seq islSeq{
+            config.seed,
+            0x9E3779B9u,
+            static_cast<unsigned int>(isl + 1)
         };
-        return std::mt19937(seq);
-    }());
-    return rng;
+        islandRngs_.emplace_back(islSeq);
+    }
 }
 
 void SymbolicRegression::parseOperators(const std::vector<std::string>& opStrings) {
@@ -1441,10 +1645,10 @@ void SymbolicRegression::initPopulation() {
     islands.clear();
     islands.resize(static_cast<std::size_t>(config.numIslands));
 
-    auto& rng = threadRng();
     std::uniform_int_distribution<int> depthDist(config.minInitDepth, config.maxInitDepth);
 
     for (int isl = 0; isl < config.numIslands; ++isl) {
+        auto& rng = islandRngs_[static_cast<std::size_t>(isl)];
         auto& pop = islands[static_cast<std::size_t>(isl)];
         pop.reserve(static_cast<std::size_t>(config.populationSize));
         for (int i = 0; i < config.populationSize; ++i) {
@@ -1657,18 +1861,50 @@ inline OptimizerType resolveIslandOptimizer(OptimizerType mode,
     return chosen;
 }
 
+struct OptProbeSpec {
+    int probeIter = 0;
+    double improveRatio = 0.0;
+    double autoPassFx = 0.0;
+    bool* promotedOut = nullptr;
+    double* probeSecOut = nullptr;
+    double* finalFxOut = nullptr;
+};
+
+inline bool fusedProbeEnabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("HPSR_FUSED_PROBE");
+        return !v || std::string(v) != "0";
+    }();
+    return enabled;
+}
+
+inline bool adGradEnabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("HPSR_AD_GRAD");
+        return !v || std::string(v) != "0";
+    }();
+    return enabled;
+}
+
 template <typename EvalFn>
 std::vector<double> runConstantOptimizer(OptimizerType opt,
                                          EvalFn&& eval,
                                          const std::vector<double>& x0,
                                          int maxIter,
                                          int lbfgsHistory,
-                                         Precision stagePrec) {
+                                         Precision stagePrec,
+                                         const OptProbeSpec& probe = {}) {
     const bool isF32 = (stagePrec == Precision::F32);
     switch (opt) {
         case OptimizerType::BFGS: {
-            const auto opts = isF32 ? bfgs::Options::forF32(maxIter)
-                                    : bfgs::Options::forF64(maxIter);
+            auto opts = isF32 ? bfgs::Options::forF32(maxIter)
+                              : bfgs::Options::forF64(maxIter);
+            opts.probe_iter          = probe.probeIter;
+            opts.probe_improve_ratio = probe.improveRatio;
+            opts.probe_auto_pass_fx  = probe.autoPassFx;
+            opts.probe_promoted_out  = probe.promotedOut;
+            opts.probe_sec_out       = probe.probeSecOut;
+            opts.final_fx_out        = probe.finalFxOut;
             return bfgs::BFGS(std::forward<EvalFn>(eval), x0, opts).first;
         }
         case OptimizerType::NELDER_MEAD: {
@@ -1682,15 +1918,70 @@ std::vector<double> runConstantOptimizer(OptimizerType opt,
         }
         case OptimizerType::LBFGS:
         default: {
-            const auto opts = isF32 ? lbfgs::Options::forF32(maxIter, lbfgsHistory)
-                                    : lbfgs::Options::forF64(maxIter, lbfgsHistory);
+            auto opts = isF32 ? lbfgs::Options::forF32(maxIter, lbfgsHistory)
+                              : lbfgs::Options::forF64(maxIter, lbfgsHistory);
+            opts.probe_iter          = probe.probeIter;
+            opts.probe_improve_ratio = probe.improveRatio;
+            opts.probe_auto_pass_fx  = probe.autoPassFx;
+            opts.probe_promoted_out  = probe.promotedOut;
+            opts.probe_sec_out       = probe.probeSecOut;
+            opts.final_fx_out        = probe.finalFxOut;
             return lbfgs::L_bfgs(std::forward<EvalFn>(eval), x0, opts).first;
         }
     }
 }
 
-} // namespace
+template <typename EvalFn, typename ValGradFn>
+std::vector<double> runConstantOptimizerWithGrad(OptimizerType opt,
+                                                 EvalFn&& eval,
+                                                 ValGradFn&& valGrad,
+                                                 const std::vector<double>& x0,
+                                                 int maxIter,
+                                                 int lbfgsHistory,
+                                                 Precision stagePrec,
+                                                 const OptProbeSpec& probe = {}) {
+    const bool isF32 = (stagePrec == Precision::F32);
+    switch (opt) {
+        case OptimizerType::BFGS: {
+            auto opts = isF32 ? bfgs::Options::forF32(maxIter)
+                              : bfgs::Options::forF64(maxIter);
+            opts.probe_iter          = probe.probeIter;
+            opts.probe_improve_ratio = probe.improveRatio;
+            opts.probe_auto_pass_fx  = probe.autoPassFx;
+            opts.probe_promoted_out  = probe.promotedOut;
+            opts.probe_sec_out       = probe.probeSecOut;
+            opts.final_fx_out        = probe.finalFxOut;
+            return bfgs::BFGS(std::forward<EvalFn>(eval),
+                              std::forward<ValGradFn>(valGrad),
+                              x0, opts).first;
+        }
+        case OptimizerType::NELDER_MEAD: {
+            const int factor = isF32 ? 2 : 3;
+            const int rawIter = std::max(maxIter * factor,
+                                         maxIter * static_cast<int>(x0.size()));
+            const int nmIter = std::min(rawIter, maxIter * 4);
+            const auto opts = isF32 ? nelder_mead::Options::forF32(nmIter)
+                                    : nelder_mead::Options::forF64(nmIter);
+            return nelder_mead::NelderMead(std::forward<EvalFn>(eval), x0, opts).first;
+        }
+        case OptimizerType::LBFGS:
+        default: {
+            auto opts = isF32 ? lbfgs::Options::forF32(maxIter, lbfgsHistory)
+                              : lbfgs::Options::forF64(maxIter, lbfgsHistory);
+            opts.probe_iter          = probe.probeIter;
+            opts.probe_improve_ratio = probe.improveRatio;
+            opts.probe_auto_pass_fx  = probe.autoPassFx;
+            opts.probe_promoted_out  = probe.promotedOut;
+            opts.probe_sec_out       = probe.probeSecOut;
+            opts.final_fx_out        = probe.finalFxOut;
+            return lbfgs::L_bfgs(std::forward<EvalFn>(eval),
+                                 std::forward<ValGradFn>(valGrad),
+                                 x0, opts).first;
+        }
+    }
+}
 
+} // namespace
 void SymbolicRegression::optimizeCoefficients() {
     if (config.lbfgsMaxIter <= 0) return;
     using SteadyClock = std::chrono::steady_clock;
@@ -1701,6 +1992,8 @@ void SymbolicRegression::optimizeCoefficients() {
     const std::size_t n = X.size();
     const Precision sPrec = screenPrecision();
     const Precision pPrec = polishPrecision();
+    const bool cacheActive = config.enableSkeletonCache && (skeletonCache_ != nullptr);
+    const std::size_t cacheMaxConsts = static_cast<std::size_t>(std::max(1, config.cacheMaxConsts));
 
     std::vector<Individual*> allInds;
     std::vector<int> islandOf;
@@ -1729,6 +2022,11 @@ void SymbolicRegression::optimizeCoefficients() {
     std::vector<double> initialMses(totalPop, std::numeric_limits<double>::infinity());
     std::vector<std::vector<double>> initialCoeffsList(totalPop);
 
+    // Metadados do cache por individuo (uint8_t evita data race do vector<bool>)
+    std::vector<std::uint8_t> skelEligible(cacheActive ? totalPop : 0, 0);
+    std::vector<std::string> skelKeys(cacheActive ? totalPop : 0);
+    std::vector<std::vector<std::size_t>> skelDfsOrders(cacheActive ? totalPop : 0);
+
     double totalCompileSec = 0.0;
     double totalEvalSec = 0.0;
     std::uint64_t totalCompiles = 0;
@@ -1736,24 +2034,59 @@ void SymbolicRegression::optimizeCoefficients() {
     std::uint64_t totalLbfgs = 0;
     std::uint64_t skippedNoConst = 0;
     std::uint64_t skippedBadFactor = 0;
+    std::uint64_t cacheHits = 0;
+    std::uint64_t cacheMisses = 0;
+    std::uint64_t cacheSkipped = 0;
 
-    // Fase 1: avalia initialMSE uma vez (em F32 quando F32/mixed estiver ativo)
+    // Fase 1: consulta SkeletonCache e avalia initialMSE uma vez
     const auto tInitPhase = SteadyClock::now();
-    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, skippedNoConst, skippedBadFactor)
+    #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, \
+                                   skippedNoConst, skippedBadFactor, cacheHits, cacheMisses, cacheSkipped)
     {
         std::vector<CandRef> localCands;
         std::vector<float> localCoeffsF32;
 
         #pragma omp for schedule(dynamic)
         for (int i = 0; i < static_cast<int>(totalPop); ++i) {
-            Individual& ind = *allInds[static_cast<std::size_t>(i)];
+            const std::size_t idx = static_cast<std::size_t>(i);
+            Individual& ind = *allInds[idx];
             if (!ind.dirty) continue;
             if (ind.nconstants == 0) {
                 ++skippedNoConst;
                 continue;
             }
 
-            initialCoeffsList[static_cast<std::size_t>(i)] = ind.getConstants();
+            if (cacheActive) {
+                std::string key;
+                std::vector<double*> slots;
+                std::vector<std::size_t> dfsOrder;
+                std::size_t dfsCursor = 0;
+                int nodeCount = 0;
+
+                if (canonicalizeSkeleton(ind.ast, key, slots, dfsOrder, dfsCursor, nodeCount, config.cacheMaxNodes) &&
+                    !slots.empty() && slots.size() <= cacheMaxConsts) {
+                    const OptimizerType islandOpt = resolveIslandOptimizer(
+                        config.optimizer, islandOf[idx], slots.size(), config.bfgsMaxDim);
+                    const std::uint8_t oBit = optimizerBit(islandOpt);
+
+                    double cachedMse = 0.0;
+                    if (skeletonCache_->tryLookupAndApply(key, oBit, config.targetCost, slots, cachedMse)) {
+                        ++cacheHits;
+                        const bool changed = ind.simplify();
+                        ind.cost = cachedMse;
+                        ind.costValid = !changed;
+                        continue;
+                    }
+                    ++cacheMisses;
+                    skelEligible[idx] = 1;
+                    skelKeys[idx] = std::move(key);
+                    skelDfsOrders[idx] = std::move(dfsOrder);
+                } else {
+                    ++cacheSkipped;
+                }
+            }
+
+            initialCoeffsList[idx] = ind.getConstants();
             double m0 = std::numeric_limits<double>::infinity();
 
             if (config.useJIT) {
@@ -1766,30 +2099,30 @@ void SymbolicRegression::optimizeCoefficients() {
 
                     auto tE = SteadyClock::now();
                     if (sPrec == Precision::F32) {
-                        toFloatCoeffs(initialCoeffsList[static_cast<std::size_t>(i)], localCoeffsF32);
+                        toFloatCoeffs(initialCoeffsList[idx], localCoeffsF32);
                         m0 = static_cast<double>(
                             jit.evalMSE(X_ptrs_f32_.data(), localCoeffsF32.data(), Y_f32_.data(), n));
                     } else {
-                        m0 = jit.evalMSE(X_ptrs_f64_.data(), initialCoeffsList[static_cast<std::size_t>(i)].data(), Y.data(), n);
+                        m0 = jit.evalMSE(X_ptrs_f64_.data(), initialCoeffsList[idx].data(), Y.data(), n);
                     }
                     totalEvalSec += secSince(tE);
                     ++totalEvals;
                 } catch (const std::runtime_error&) {
                     auto tE = SteadyClock::now();
-                    m0 = calculateMSEExact(ind, initialCoeffsList[static_cast<std::size_t>(i)], sPrec);
+                    m0 = calculateMSEExact(ind, initialCoeffsList[idx], sPrec);
                     totalEvalSec += secSince(tE);
                     ++totalEvals;
                 }
             } else {
                 auto tE = SteadyClock::now();
-                m0 = calculateMSEExact(ind, initialCoeffsList[static_cast<std::size_t>(i)], sPrec);
+                m0 = calculateMSEExact(ind, initialCoeffsList[idx], sPrec);
                 totalEvalSec += secSince(tE);
                 ++totalEvals;
             }
 
-            initialMses[static_cast<std::size_t>(i)] = m0;
+            initialMses[idx] = m0;
 
-            const double bestKnownCost = bestKnownCostPerIsland[static_cast<std::size_t>(islandOf[static_cast<std::size_t>(i)])];
+            const double bestKnownCost = bestKnownCostPerIsland[static_cast<std::size_t>(islandOf[idx])];
             const bool wayTooBad =
                 std::isfinite(bestKnownCost) &&
                 config.lbfgsSkipFactor > 0.0 &&
@@ -1819,6 +2152,9 @@ void SymbolicRegression::optimizeCoefficients() {
         stats_.lbfgsInitScreenSec    += initScreenWall;
         stats_.lbfgsSkippedNoConst   += skippedNoConst;
         stats_.lbfgsSkippedBadFactor += skippedBadFactor;
+        stats_.cacheHits             += cacheHits;
+        stats_.cacheMisses           += cacheMisses;
+        stats_.cacheSkipped          += cacheSkipped;
 
         g_lastLbfgsBreakdown.initScreenSec    += initScreenWall;
         g_lastLbfgsBreakdown.skippedNoConst   += skippedNoConst;
@@ -1827,12 +2163,18 @@ void SymbolicRegression::optimizeCoefficients() {
         g_lastLbfgsBreakdown.kernelEvalSec    += totalEvalSec;
         g_lastLbfgsBreakdown.jitCompiles      += totalCompiles;
         g_lastLbfgsBreakdown.kernelEvals      += totalEvals;
+        g_lastLbfgsBreakdown.cacheHits        += cacheHits;
+        g_lastLbfgsBreakdown.cacheMisses      += cacheMisses;
+        g_lastLbfgsBreakdown.cacheSkipped     += cacheSkipped;
         return;
     }
 
     const auto tSortPrep = SteadyClock::now();
     std::sort(candidates.begin(), candidates.end(),
-              [](const CandRef& a, const CandRef& b) { return a.estMse < b.estMse; });
+              [](const CandRef& a, const CandRef& b) {
+                  if (a.estMse != b.estMse) return a.estMse < b.estMse;
+                  return a.flatIdx < b.flatIdx;
+              });
 
     // Marca Top-K por ilha para garantir orcamento justo de otimizacao a cada ilha
     std::vector<bool> isTopK(totalPop, false);
@@ -1857,7 +2199,7 @@ void SymbolicRegression::optimizeCoefficients() {
     std::uint64_t probeRejected = 0;
     std::uint64_t fullRuns = 0;
 
-    // Fase 2: L-BFGS/BFGS/NM com sonda curta e promocao para candidatos bons/promissores
+    // Fase 2: L-BFGS/BFGS/NM com sonda embutida (Hessiana quente) ou 2 estagios
     #pragma omp parallel reduction(+:totalCompileSec, totalEvalSec, totalCompiles, totalEvals, totalLbfgs, \
                                    probeWallSum, fullWallSum, postWallSum, \
                                    topKDirectFull, probeRuns, probePromoted, probeRejected, fullRuns)
@@ -1879,7 +2221,8 @@ void SymbolicRegression::optimizeCoefficients() {
                                      Precision stagePrec,
                                      std::vector<double>& outCoeffs,
                                      double& outMSE,
-                                     double& stageWallAcc) {
+                                     double& stageWallAcc,
+                                     const OptProbeSpec& probeSpec = {}) {
                 const auto tStage = SteadyClock::now();
                 auto checkFinite = [](const std::vector<double>& v, std::size_t expected) {
                     if (v.size() != expected) return false;
@@ -1887,6 +2230,53 @@ void SymbolicRegression::optimizeCoefficients() {
                         if (!std::isfinite(x)) return false;
                     }
                     return true;
+                };
+
+                auto invokeOptimizer = [&](auto&& objFunc) -> std::vector<double> {
+                    const bool useAD = adGradEnabled() &&
+                                       (islandOpt != OptimizerType::NELDER_MEAD);
+                    if (!useAD) {
+                        return runConstantOptimizer(
+                            islandOpt, objFunc, startCoeffs, maxIter,
+                            config.lbfgsHistory, stagePrec, probeSpec);
+                    }
+                    if (stagePrec == Precision::F32) {
+                        TapeGrad<float> tape(ind.ast);
+                        auto vg = [&](const std::vector<double>& c, std::vector<double>& g) -> double {
+                            auto tE = SteadyClock::now();
+                            const double m = tape(X_ptrs_f32_.data(), Y_f32_.data(), n, c, g);
+                            totalEvalSec += secSince(tE);
+                            ++totalEvals;
+                            return m;
+                        };
+                        return runConstantOptimizerWithGrad(
+                            islandOpt, objFunc, vg, startCoeffs, maxIter,
+                            config.lbfgsHistory, stagePrec, probeSpec);
+                    } else {
+                        TapeGrad<double> tape(ind.ast);
+                        auto vg = [&](const std::vector<double>& c, std::vector<double>& g) -> double {
+                            auto tE = SteadyClock::now();
+                            const double m = tape(X_ptrs_f64_.data(), Y.data(), n, c, g);
+                            totalEvalSec += secSince(tE);
+                            ++totalEvals;
+                            return m;
+                        };
+                        return runConstantOptimizerWithGrad(
+                            islandOpt, objFunc, vg, startCoeffs, maxIter,
+                            config.lbfgsHistory, stagePrec, probeSpec);
+                    }
+                };
+
+                auto finalizeMSE = [&](auto&& exactEval) -> double {
+                    if (!checkFinite(outCoeffs, startCoeffs.size())) {
+                        return std::numeric_limits<double>::infinity();
+                    }
+                    if (probeSpec.finalFxOut &&
+                        std::isfinite(*probeSpec.finalFxOut) &&
+                        *probeSpec.finalFxOut < 1e29) {
+                        return *probeSpec.finalFxOut;
+                    }
+                    return exactEval(outCoeffs);
                 };
 
                 bool usedJIT = false;
@@ -1920,12 +2310,8 @@ void SymbolicRegression::optimizeCoefficients() {
                         };
 
                         ++totalLbfgs;
-                        outCoeffs = runConstantOptimizer(
-                            islandOpt, lbfgsFunc, startCoeffs, maxIter,
-                            config.lbfgsHistory, stagePrec);
-                        outMSE = checkFinite(outCoeffs, startCoeffs.size())
-                                     ? exactEval(outCoeffs)
-                                     : std::numeric_limits<double>::infinity();
+                        outCoeffs = invokeOptimizer(lbfgsFunc);
+                        outMSE = finalizeMSE(exactEval);
                     } catch (const std::runtime_error&) {
                         usedJIT = false;
                     }
@@ -1946,12 +2332,8 @@ void SymbolicRegression::optimizeCoefficients() {
                     };
 
                     ++totalLbfgs;
-                    outCoeffs = runConstantOptimizer(
-                        islandOpt, lbfgsFunc, startCoeffs, maxIter,
-                        config.lbfgsHistory, stagePrec);
-                    outMSE = checkFinite(outCoeffs, startCoeffs.size())
-                                 ? exactEval(outCoeffs)
-                                 : std::numeric_limits<double>::infinity();
+                    outCoeffs = invokeOptimizer(lbfgsFunc);
+                    outMSE = finalizeMSE(exactEval);
                 }
                 stageWallAcc += secSince(tStage);
             };
@@ -1959,36 +2341,111 @@ void SymbolicRegression::optimizeCoefficients() {
             double optimizedMSE = std::numeric_limits<double>::infinity();
             std::vector<double> optimizedCoeffs;
             Precision finalStagePrec = pPrec;
+            bool ranFull = false;
 
             if (isTopK[i] || probeIter >= config.lbfgsMaxIter) {
                 ++topKDirectFull;
                 ++fullRuns;
+                ranFull = true;
+                double finalFx = std::numeric_limits<double>::quiet_NaN();
+                OptProbeSpec spec;
+                spec.finalFxOut = &finalFx;
                 runLbfgsStage(initialCoeffs, config.lbfgsMaxIter, pPrec,
-                              optimizedCoeffs, optimizedMSE, fullWallSum);
+                              optimizedCoeffs, optimizedMSE, fullWallSum, spec);
                 finalStagePrec = pPrec;
             } else {
-                ++probeRuns;
-                std::vector<double> probeCoeffs;
-                double probeMSE = std::numeric_limits<double>::infinity();
-                runLbfgsStage(initialCoeffs, probeIter, sPrec,
-                              probeCoeffs, probeMSE, probeWallSum);
+                const bool canFuseProbe =
+                    fusedProbeEnabled() &&
+                    (sPrec == pPrec) &&
+                    (islandOpt != OptimizerType::NELDER_MEAD) &&
+                    (probeIter > 0 && probeIter < config.lbfgsMaxIter);
 
-                const bool improvedEnough =
-                    std::isfinite(probeMSE) &&
-                    probeMSE <= initialMSE * (1.0 - config.lbfgsImproveRatio);
+                if (canFuseProbe) {
+                    bool promoted = false;
+                    double probeSec = 0.0;
+                    double finalFx = std::numeric_limits<double>::quiet_NaN();
 
-                if (improvedEnough && probeIter < config.lbfgsMaxIter) {
-                    ++probePromoted;
-                    ++fullRuns;
-                    runLbfgsStage(probeCoeffs, config.lbfgsMaxIter, pPrec,
-                                  optimizedCoeffs, optimizedMSE, fullWallSum);
+                    OptProbeSpec spec;
+                    spec.probeIter    = probeIter;
+                    spec.improveRatio = config.lbfgsImproveRatio;
+                    spec.autoPassFx   = 0.0;
+                    spec.promotedOut  = &promoted;
+                    spec.probeSecOut  = &probeSec;
+                    spec.finalFxOut   = &finalFx;
+
+                    double callWall = 0.0;
+                    runLbfgsStage(initialCoeffs, config.lbfgsMaxIter, pPrec,
+                                  optimizedCoeffs, optimizedMSE, callWall, spec);
+
+                    ++probeRuns;
+                    if (promoted) {
+                        ++probePromoted;
+                        ++fullRuns;
+                        ranFull = true;
+                        const double clampedProbe = std::min(probeSec, callWall);
+                        probeWallSum += clampedProbe;
+                        fullWallSum  += (callWall - clampedProbe);
+                    } else {
+                        const bool convergedEarly =
+                            std::isfinite(optimizedMSE) &&
+                            (optimizedMSE <= initialMSE * (1.0 - config.lbfgsImproveRatio) ||
+                             initialMSE <= 1e-30);
+                        if (convergedEarly) {
+                            ranFull = true;
+                        }
+                        ++probeRejected;
+                        probeWallSum += callWall;
+                    }
                     finalStagePrec = pPrec;
                 } else {
-                    ++probeRejected;
-                    optimizedCoeffs = std::move(probeCoeffs);
-                    optimizedMSE = probeMSE;
-                    finalStagePrec = sPrec;
+                    ++probeRuns;
+                    std::vector<double> probeCoeffs;
+                    double probeMSE = std::numeric_limits<double>::infinity();
+                    double probeFinalFx = std::numeric_limits<double>::quiet_NaN();
+                    OptProbeSpec probeOnlySpec;
+                    probeOnlySpec.finalFxOut = &probeFinalFx;
+                    runLbfgsStage(initialCoeffs, probeIter, sPrec,
+                                  probeCoeffs, probeMSE, probeWallSum, probeOnlySpec);
+
+                    const bool improvedEnough =
+                        std::isfinite(probeMSE) &&
+                        probeMSE <= initialMSE * (1.0 - config.lbfgsImproveRatio);
+
+                    if (improvedEnough && probeIter < config.lbfgsMaxIter) {
+                        ++probePromoted;
+                        ++fullRuns;
+                        ranFull = true;
+                        double fullFinalFx = std::numeric_limits<double>::quiet_NaN();
+                        OptProbeSpec fullOnlySpec;
+                        fullOnlySpec.finalFxOut = &fullFinalFx;
+                        runLbfgsStage(probeCoeffs, config.lbfgsMaxIter - probeIter, pPrec,
+                                      optimizedCoeffs, optimizedMSE, fullWallSum, fullOnlySpec);
+                        finalStagePrec = pPrec;
+                    } else {
+                        ++probeRejected;
+                        optimizedCoeffs = std::move(probeCoeffs);
+                        optimizedMSE = probeMSE;
+                        finalStagePrec = sPrec;
+                    }
                 }
+            }
+
+            // Registra no SkeletonCache somente apos otimizacao Full (em polishPrecision)
+            if (cacheActive && ranFull && skelEligible[i] && finalStagePrec == pPrec) {
+                double recMse = std::numeric_limits<double>::infinity();
+                const std::vector<double>* recCoeffs = nullptr;
+
+                if (std::isfinite(optimizedMSE) &&
+                    (sPrec != pPrec || optimizedMSE < initialMSE)) {
+                    recMse = optimizedMSE;
+                    recCoeffs = &optimizedCoeffs;
+                } else if (std::isfinite(initialMSE) && sPrec == pPrec) {
+                    recMse = initialMSE;
+                    recCoeffs = &initialCoeffs;
+                }
+
+                skeletonCache_->recordFull(
+                    skelKeys[i], optimizerBit(islandOpt), recMse, recCoeffs, skelDfsOrders[i]);
             }
 
             const auto tPost = SteadyClock::now();
@@ -2011,6 +2468,9 @@ void SymbolicRegression::optimizeCoefficients() {
     stats_.jitCompilations     += totalCompiles;
     stats_.kernelEvaluations   += totalEvals;
     stats_.lbfgsCalls          += totalLbfgs;
+    stats_.cacheHits           += cacheHits;
+    stats_.cacheMisses         += cacheMisses;
+    stats_.cacheSkipped        += cacheSkipped;
 
     g_lastLbfgsBreakdown.initScreenSec     += initScreenWall;
     g_lastLbfgsBreakdown.sortPrepSec       += sortPrepWall;
@@ -2030,6 +2490,9 @@ void SymbolicRegression::optimizeCoefficients() {
     g_lastLbfgsBreakdown.jitCompiles       += totalCompiles;
     g_lastLbfgsBreakdown.kernelEvals       += totalEvals;
     g_lastLbfgsBreakdown.lbfgsCalls        += totalLbfgs;
+    g_lastLbfgsBreakdown.cacheHits         += cacheHits;
+    g_lastLbfgsBreakdown.cacheMisses       += cacheMisses;
+    g_lastLbfgsBreakdown.cacheSkipped      += cacheSkipped;
 
     stats_.lbfgsInitScreenSec     += initScreenWall;
     stats_.lbfgsSortPrepSec       += sortPrepWall;
@@ -2056,11 +2519,11 @@ void SymbolicRegression::optimizeCoefficients() {
                   << " | post~=" << b.postApplySec << "s"
                   << " | skipNoC=" << b.skippedNoConst
                   << " | skipFac=" << b.skippedBadFactor
+                  << " | cache=" << b.cacheHits << "H/" << b.cacheMisses << "M/" << b.cacheSkipped << "S"
                   << " | jitC=" << b.jitCompiles << " (" << b.jitCompileSec << "s thr)"
                   << " | evals=" << b.kernelEvals << " (" << b.kernelEvalSec << "s thr)\n";
     }
 }
-
 void SymbolicRegression::updateFitness() {
     using SteadyClock = std::chrono::steady_clock;
     const double n = static_cast<double>(X.size());
@@ -2140,10 +2603,10 @@ void SymbolicRegression::updateFitness() {
 
 void SymbolicRegression::sortIndividuals() {
     for (auto& isl : islands) {
-        std::sort(isl.begin(), isl.end(),
-                  [](const Individual& lhs, const Individual& rhs) {
-                      return lhs.getFitness() > rhs.getFitness();
-                  });
+        std::stable_sort(isl.begin(), isl.end(),
+                         [](const Individual& lhs, const Individual& rhs) {
+                             return lhs.getFitness() > rhs.getFitness();
+                         });
     }
 }
 
@@ -2151,7 +2614,7 @@ void SymbolicRegression::migrateIslands() {
     const std::size_t nIslands = islands.size();
     if (nIslands <= 1 || config.migrationCount <= 0) return;
 
-    auto& rng = threadRng();
+    auto& rng = globalRng_;
     const std::size_t targetCount = static_cast<std::size_t>(config.migrationCount);
 
     // 1) Coleta 1 elite por -BIC e amostra o restante da frente de Pareto local
@@ -2291,7 +2754,7 @@ void SymbolicRegression::updateGlobalHallOfFame() {
 
 void SymbolicRegression::resetIsland(std::size_t islandIdx) {
     auto& pop = islands[islandIdx];
-    auto& rng = threadRng();
+    auto& rng = islandRngs_[islandIdx];
     std::uniform_int_distribution<int> depthDist(config.minInitDepth, config.maxInitDepth);
 
     pop.clear();
@@ -2326,7 +2789,7 @@ std::size_t SymbolicRegression::tournamentSelection(const std::vector<Individual
     // Torneio Age-Fitness Pareto Optimization (AFPO):
     // Maximiza fitness (-BIC) e minimiza age (geracoes).
     const int k = std::min<int>(config.tournamentSize, static_cast<int>(n));
-    std::size_t poolBuf[32];
+    std::size_t poolBuf[32] {};
     std::vector<std::size_t> poolDyn;
     std::size_t* candidates = poolBuf;
     if (k > 32) {
@@ -2349,7 +2812,7 @@ std::size_t SymbolicRegression::tournamentSelection(const std::vector<Individual
                (a.fitness > b.fitness || a.age < b.age);
     };
 
-    std::size_t frontBuf[32];
+    std::size_t frontBuf[32] {};
     std::vector<std::size_t> frontDyn;
     std::size_t* front = frontBuf;
     if (k > 32) {
@@ -2624,7 +3087,6 @@ bool SymbolicRegression::mutate(Individual& ind, std::mt19937& rng) const {
     ind.costValid = false;
     return true;
 }
-
 void SymbolicRegression::crossPopulation() {
     const std::size_t popSize = static_cast<std::size_t>(config.populationSize);
     const std::size_t maxElites = static_cast<std::size_t>(config.elitismCount);
@@ -2632,15 +3094,18 @@ void SymbolicRegression::crossPopulation() {
         popSize - maxElites,
         static_cast<std::size_t>(std::round(popSize * config.immigrantRate)));
 
-    auto& rng = threadRng();
     const int immMin = std::min(config.minInitDepth, 1);
     const int immMax = std::max(immMin, std::min(3, config.maxInitDepth));
-    std::uniform_int_distribution<int> immDepthDist(immMin, immMax);
-    std::bernoulli_distribution mutDist(config.mutationRate);
 
     std::uint64_t retiredThisGen = 0;
 
-    for (auto& pop : islands) {
+    #pragma omp parallel for schedule(static) reduction(+:retiredThisGen)
+    for (int islIdx = 0; islIdx < static_cast<int>(islands.size()); ++islIdx) {
+        auto& pop = islands[static_cast<std::size_t>(islIdx)];
+        auto& rng = islandRngs_[static_cast<std::size_t>(islIdx)];
+        std::uniform_int_distribution<int> immDepthDist(immMin, immMax);
+        std::bernoulli_distribution mutDist(config.mutationRate);
+
         std::vector<Individual> nextPop;
         nextPop.reserve(popSize);
 
@@ -2869,6 +3334,10 @@ Individual SymbolicRegression::run() {
     g_lastLbfgsBreakdown = LbfgsDetailedBreakdown{};
     globalHallOfFame_.clear();
     hasGlobalBest_ = false;
+    if (!skeletonCache_) {
+        skeletonCache_ = std::make_unique<SkeletonCache>();
+    }
+    skeletonCache_->reset(config.cacheMaxAttempts, config.cacheMaxEntries);
     const auto tRunStart = SteadyClock::now();
 
     if (config.verbose && config.useJIT) {
@@ -2886,6 +3355,8 @@ Individual SymbolicRegression::run() {
                   << " | prec=" << precLabel
                   << " | fma=" << (config.enableFMA ? "ON" : "OFF")
                   << " | islands=" << config.numIslands
+                  << " | cache=" << (config.enableSkeletonCache ? "ON" : "OFF")
+                  << " (k=" << config.cacheMaxAttempts << ")"
                   << " | arena=" << (arenaOk ? "ON" : "FALLBACK") << '\n';
     }
 
