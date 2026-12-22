@@ -252,6 +252,12 @@ double TanhNode::operate(double v) const { return std::tanh(v); }
 float TanhNode::operate(float v) const { return std::tanh(v); }
 std::string TanhNode::getIdentifier() const { return "tanh"; }
 
+
+ErfNode::ErfNode(BaseNode* child) : UnaryNode(child) {}
+double ErfNode::operate(double v) const { return std::erf(v); }
+float ErfNode::operate(float v) const { return std::erf(v); }
+std::string ErfNode::getIdentifier() const { return "erf"; }
+
 // =============================================================================
 // Folhas
 // =============================================================================

@@ -441,6 +441,7 @@ BaseNode* Individual::cloneAST(const BaseNode* node) {
     if (auto* n = dynamic_cast<const SinNode*>(node))    return new SinNode(cloneAST(n->child));
     if (auto* n = dynamic_cast<const CosNode*>(node))    return new CosNode(cloneAST(n->child));
     if (auto* n = dynamic_cast<const TanhNode*>(node))   return new TanhNode(cloneAST(n->child));
+    if (auto* n = dynamic_cast<const ErfNode*>(node))    return new ErfNode(cloneAST(n->child));
 
     if (auto* n = dynamic_cast<const VariableNode*>(node)) return new VariableNode(n->id);
     if (auto* n = dynamic_cast<const ConstantNode*>(node)) return new ConstantNode(n->value, n->id);
@@ -1635,6 +1636,7 @@ void SymbolicRegression::parseOperators(const std::vector<std::string>& opString
         else if (op == "sin")               allowedUnaryOps_.push_back(OpType::SIN);
         else if (op == "cos")               allowedUnaryOps_.push_back(OpType::COS);
         else if (op == "tanh")              allowedUnaryOps_.push_back(OpType::TANH);
+        else if (op == "erf")               allowedUnaryOps_.push_back(OpType::ERF);
     }
     if (allowedBinaryOps_.empty() && allowedUnaryOps_.empty()) {
         allowedBinaryOps_ = {OpType::ADD, OpType::SUB, OpType::MUL, OpType::DIV};
@@ -1684,9 +1686,12 @@ BaseNode* SymbolicRegression::makeUnaryNode(OpType op, BaseNode* child) {
         case OpType::SIN:    return new SinNode(child);
         case OpType::COS:    return new CosNode(child);
         case OpType::TANH:   return new TanhNode(child);
+        case OpType::ERF:    return new ErfNode(child);
+        
         default: throw std::invalid_argument("Invalid unary operator");
     }
 }
+
 
 bool SymbolicRegression::violatesNestedConstraints(const BaseNode* node,
                                                    bool inTrig,
@@ -1696,7 +1701,8 @@ bool SymbolicRegression::violatesNestedConstraints(const BaseNode* node,
     const bool isTrig =
         dynamic_cast<const SinNode*>(node) != nullptr ||
         dynamic_cast<const CosNode*>(node) != nullptr ||
-        dynamic_cast<const TanhNode*>(node) != nullptr;
+        dynamic_cast<const TanhNode*>(node) != nullptr ||
+        dynamic_cast<const ErfNode*>(node) != nullptr;
 
     const bool isExpLog =
         dynamic_cast<const ExpNode*>(node) != nullptr ||
@@ -1742,7 +1748,8 @@ BaseNode* SymbolicRegression::randomNodeConstrained(int minDepth,
     std::vector<OpType> validUnary;
     validUnary.reserve(allowedUnaryOps_.size());
     for (OpType op : allowedUnaryOps_) {
-        const bool opTrig = (op == OpType::SIN || op == OpType::COS || op == OpType::TANH);
+        const bool opTrig = (op == OpType::SIN || op == OpType::COS ||
+                             op == OpType::TANH || op == OpType::ERF);
         const bool opExpLog = (op == OpType::EXP || op == OpType::LOG);
         if (config.forbidNestedTranscendentals &&
             ((inTrig && opTrig) || (inExpLog && opExpLog))) {
@@ -1767,7 +1774,8 @@ BaseNode* SymbolicRegression::randomNodeConstrained(int minDepth,
     if (chooseUnary) {
         std::uniform_int_distribution<std::size_t> d(0, validUnary.size() - 1);
         const OpType op = validUnary[d(rng)];
-        const bool nextTrig = inTrig || (op == OpType::SIN || op == OpType::COS || op == OpType::TANH);
+        const bool nextTrig = inTrig || (op == OpType::SIN || op == OpType::COS ||
+                                         op == OpType::TANH || op == OpType::ERF);
         const bool nextExpLog = inExpLog || (op == OpType::EXP || op == OpType::LOG);
         BaseNode* child = randomNodeConstrained(minDepth, maxDepth, currDepth + 1, rng, nextTrig, nextExpLog);
         return makeUnaryNode(op, child);

@@ -607,7 +607,7 @@ struct CLIOptions {
     std::vector<std::string> binaryOps = {"+", "-", "*", "/", "^"};
     std::vector<std::string> unaryOps  = {
         "neg", "abs", "square", "cube", "sqrt", "inv", "relu",
-        "exp", "log", "sin", "cos", "tanh"
+        "exp", "log", "sin", "cos", "tanh", "erf"
     };
 
     SRConfig sr;
@@ -673,8 +673,8 @@ void printHelp(const Theme& t) {
               << "  --insert-prob <f>                       Insert/wrap mutation probability (default: 0.25)\n"
               << "  --subtree-prob <f>                      Subtree mutation probability (default: 0.25)\n"
               << "  --immigrant-rate <f>                    Immigrant fraction per generation (default: 0.10)\n"
-              << "  --allow-nested-transcendentals          Allow nested sin/cos/tanh or exp/log (default: forbidden)\n"
-              << "  --forbid-nested-transcendentals         Forbid nested sin/cos/tanh or exp/log (default)\n"
+              << "  --allow-nested-transcendentals          Allow nested sin/cos/tanh/erf or exp/log (default: forbidden)\n"
+              << "  --forbid-nested-transcendentals         Forbid nested sin/cos/tanh/erf or exp/log (default)\n"
               << "  --parsimony <f>                         BIC complexity penalty weight (default: 2.0)\n"
               << "  --target-cost <f>                       Early-stop target MSE (default: 1e-8)\n"
               << "  --patience <N>                          Global early stop after N gens without BIC gain (default: 0)\n\n"

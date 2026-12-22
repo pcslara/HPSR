@@ -35,15 +35,16 @@ enum MathIdx : std::size_t {
     M_LOG = 1,
     M_SIN = 2,
     M_COS = 3,
-    M_TANH = 4
+    M_TANH = 4,
+    M_ERF  = 5
 };
 
 struct LibmvecCache {
     bool hasAvx2 = false;
 #if HPSR_TAPE_HAS_X86_SIMD
-    VecUnaryF64  u64[5]{};
+    VecUnaryF64  u64[6]{};
     VecBinaryF64 pow64 = nullptr;
-    VecUnaryF32  u32[5]{};
+    VecUnaryF32  u32[6]{};
     VecBinaryF32 pow32 = nullptr;
 #endif
 
@@ -70,6 +71,7 @@ private:
         t.u64[M_SIN]  = reinterpret_cast<VecUnaryF64>(sym("_ZGVdN4v_sin"));
         t.u64[M_COS]  = reinterpret_cast<VecUnaryF64>(sym("_ZGVdN4v_cos"));
         t.u64[M_TANH] = reinterpret_cast<VecUnaryF64>(sym("_ZGVdN4v_tanh"));
+        t.u64[M_ERF]  = reinterpret_cast<VecUnaryF64>(sym("_ZGVdN4v_erf"));
         t.pow64       = reinterpret_cast<VecBinaryF64>(sym("_ZGVdN4vv_pow"));
 
         t.u32[M_EXP]  = reinterpret_cast<VecUnaryF32>(sym("_ZGVdN8v_expf"));
@@ -77,6 +79,7 @@ private:
         t.u32[M_SIN]  = reinterpret_cast<VecUnaryF32>(sym("_ZGVdN8v_sinf"));
         t.u32[M_COS]  = reinterpret_cast<VecUnaryF32>(sym("_ZGVdN8v_cosf"));
         t.u32[M_TANH] = reinterpret_cast<VecUnaryF32>(sym("_ZGVdN8v_tanhf"));
+        t.u32[M_ERF]  = reinterpret_cast<VecUnaryF32>(sym("_ZGVdN8v_erff"));
         t.pow32       = reinterpret_cast<VecBinaryF32>(sym("_ZGVdN8vv_powf"));
 #endif
         return t;
@@ -304,7 +307,7 @@ private:
         Var, Const,
         Add, Sub, Mul, Div, Pow,
         Neg, Abs, Square, Cube, Sqrt, Inv, Relu,
-        Exp, Log, Sin, Cos, Tanh
+        Exp, Log, Sin, Cos, Tanh, Erf
     };
 
     struct Op {
@@ -374,6 +377,7 @@ private:
             else if (is<SinNode>(n))    k = K::Sin;
             else if (is<CosNode>(n))    k = K::Cos;
             else if (is<TanhNode>(n))   k = K::Tanh;
+            else if (is<ErfNode>(n))    k = K::Erf;
             else throw std::runtime_error("TapeGrad: operador unario nao suportado.");
             return push(k, a, -1, -1, tape_[static_cast<std::size_t>(a)].need);
         }
@@ -424,6 +428,7 @@ private:
             case K::Sin:    evalUnaryMath<T>(M_SIN,  static_cast<T(*)(T)>(&std::sin),  a, v, len); break;
             case K::Cos:    evalUnaryMath<T>(M_COS,  static_cast<T(*)(T)>(&std::cos),  a, v, len); break;
             case K::Tanh:   evalUnaryMath<T>(M_TANH, static_cast<T(*)(T)>(&std::tanh), a, v, len); break;
+            case K::Erf:    evalUnaryMath<T>(M_ERF, static_cast<T(*)(T)>(&std::erf), a, v, len); break;
             default: break;
         }
     }
@@ -560,6 +565,14 @@ private:
                 case K::Tanh:
                     for (std::size_t i = 0; i < len; ++i) da[i] = d[i] * (T(1) - v[i] * v[i]);
                     break;
+                case K::Erf: {
+                    constexpr T kTwoOverSqrtPi = static_cast<T>(1.12837916709551257390);
+                    alignas(32) T negSq[kBlock];
+                    for (std::size_t i = 0; i < len; ++i) negSq[i] = -(a[i] * a[i]);
+                    evalUnaryMath<T>(M_EXP, static_cast<T(*)(T)>(&std::exp), negSq, da, len);
+                    for (std::size_t i = 0; i < len; ++i) da[i] = d[i] * (kTwoOverSqrtPi * da[i]);
+                    break;
+                }
                 default:
                     break;
             }

@@ -36,7 +36,8 @@ enum class OpType : int {
     LOG = 15,
     SIN = 16,
     COS = 17,
-    TANH = 18
+    TANH = 18,
+    ERF = 19
 };
 
 enum class OptimizerType {

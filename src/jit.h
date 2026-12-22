@@ -169,7 +169,8 @@ private:
         SIN,
         COS,
         TANH,
-        POW
+        POW,
+        ERF
     };
 
     struct FMAMatch {

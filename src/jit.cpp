@@ -2,16 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 
-#include <dlfcn.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#include <cstdlib>
 #include <dlfcn.h>
 #include <immintrin.h>
 #include <sys/mman.h>
@@ -99,6 +96,7 @@ DEFINE_VEC_FALLBACK_UNARY(fb_avx2_log_f64,  V4d,  double, 4,  "avx2",    std::lo
 DEFINE_VEC_FALLBACK_UNARY(fb_avx2_sin_f64,  V4d,  double, 4,  "avx2",    std::sin)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx2_cos_f64,  V4d,  double, 4,  "avx2",    std::cos)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx2_tanh_f64, V4d,  double, 4,  "avx2",    std::tanh)
+DEFINE_VEC_FALLBACK_UNARY(fb_avx2_erf_f64,  V4d,  double, 4,  "avx2",    std::erf)
 DEFINE_VEC_FALLBACK_BINARY(fb_avx2_pow_f64, V4d,  double, 4,  "avx2",    std::pow)
 
 DEFINE_VEC_FALLBACK_UNARY(fb_avx2_exp_f32,  V8f,  float,  8,  "avx2",    std::exp)
@@ -106,6 +104,7 @@ DEFINE_VEC_FALLBACK_UNARY(fb_avx2_log_f32,  V8f,  float,  8,  "avx2",    std::lo
 DEFINE_VEC_FALLBACK_UNARY(fb_avx2_sin_f32,  V8f,  float,  8,  "avx2",    std::sin)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx2_cos_f32,  V8f,  float,  8,  "avx2",    std::cos)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx2_tanh_f32, V8f,  float,  8,  "avx2",    std::tanh)
+DEFINE_VEC_FALLBACK_UNARY(fb_avx2_erf_f32,  V8f,  float,  8,  "avx2",    std::erf)
 DEFINE_VEC_FALLBACK_BINARY(fb_avx2_pow_f32, V8f,  float,  8,  "avx2",    std::pow)
 
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_exp_f64,  V8d,  double, 8,  "avx512f", std::exp)
@@ -113,6 +112,7 @@ DEFINE_VEC_FALLBACK_UNARY(fb_avx512_log_f64,  V8d,  double, 8,  "avx512f", std::
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_sin_f64,  V8d,  double, 8,  "avx512f", std::sin)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_cos_f64,  V8d,  double, 8,  "avx512f", std::cos)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_tanh_f64, V8d,  double, 8,  "avx512f", std::tanh)
+DEFINE_VEC_FALLBACK_UNARY(fb_avx512_erf_f64,  V8d,  double, 8,  "avx512f", std::erf)
 DEFINE_VEC_FALLBACK_BINARY(fb_avx512_pow_f64, V8d,  double, 8,  "avx512f", std::pow)
 
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_exp_f32,  V16f, float,  16, "avx512f", std::exp)
@@ -120,6 +120,7 @@ DEFINE_VEC_FALLBACK_UNARY(fb_avx512_log_f32,  V16f, float,  16, "avx512f", std::
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_sin_f32,  V16f, float,  16, "avx512f", std::sin)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_cos_f32,  V16f, float,  16, "avx512f", std::cos)
 DEFINE_VEC_FALLBACK_UNARY(fb_avx512_tanh_f32, V16f, float,  16, "avx512f", std::tanh)
+DEFINE_VEC_FALLBACK_UNARY(fb_avx512_erf_f32,  V16f, float,  16, "avx512f", std::erf)
 DEFINE_VEC_FALLBACK_BINARY(fb_avx512_pow_f32, V16f, float,  16, "avx512f", std::pow)
 
 #undef DEFINE_VEC_FALLBACK_UNARY
@@ -454,6 +455,7 @@ void* JIT::resolveMathFn(MathFunc fn, SIMDMode mode, Precision prec, LaneWidth w
                 case MathFunc::SIN:  return reinterpret_cast<void*>(static_cast<U64>(&::sin));
                 case MathFunc::COS:  return reinterpret_cast<void*>(static_cast<U64>(&::cos));
                 case MathFunc::TANH: return reinterpret_cast<void*>(static_cast<U64>(&::tanh));
+                case MathFunc::ERF:  return reinterpret_cast<void*>(static_cast<U64>(&::erf));
                 case MathFunc::POW:  return reinterpret_cast<void*>(static_cast<B64>(&::pow));
             }
         } else {
@@ -465,6 +467,7 @@ void* JIT::resolveMathFn(MathFunc fn, SIMDMode mode, Precision prec, LaneWidth w
                 case MathFunc::SIN:  return reinterpret_cast<void*>(static_cast<U32>(&::sinf));
                 case MathFunc::COS:  return reinterpret_cast<void*>(static_cast<U32>(&::cosf));
                 case MathFunc::TANH: return reinterpret_cast<void*>(static_cast<U32>(&::tanhf));
+                case MathFunc::ERF:  return reinterpret_cast<void*>(static_cast<U32>(&::erff));
                 case MathFunc::POW:  return reinterpret_cast<void*>(static_cast<B32>(&::powf));
             }
         }
@@ -481,6 +484,7 @@ void* JIT::resolveMathFn(MathFunc fn, SIMDMode mode, Precision prec, LaneWidth w
             case MathFunc::SIN:  sym = "_ZGVdN4v_sin";  fallback = reinterpret_cast<void*>(&fb_avx2_sin_f64);  break;
             case MathFunc::COS:  sym = "_ZGVdN4v_cos";  fallback = reinterpret_cast<void*>(&fb_avx2_cos_f64);  break;
             case MathFunc::TANH: sym = "_ZGVdN4v_tanh"; fallback = reinterpret_cast<void*>(&fb_avx2_tanh_f64); break;
+            case MathFunc::ERF:  sym = "_ZGVdN4v_erf";  fallback = reinterpret_cast<void*>(&fb_avx2_erf_f64);  break;
             case MathFunc::POW:  sym = "_ZGVdN4vv_pow"; fallback = reinterpret_cast<void*>(&fb_avx2_pow_f64);  break;
         }
     } else if (!avx512 && f32) {
@@ -490,6 +494,7 @@ void* JIT::resolveMathFn(MathFunc fn, SIMDMode mode, Precision prec, LaneWidth w
             case MathFunc::SIN:  sym = "_ZGVdN8v_sinf";  fallback = reinterpret_cast<void*>(&fb_avx2_sin_f32);  break;
             case MathFunc::COS:  sym = "_ZGVdN8v_cosf";  fallback = reinterpret_cast<void*>(&fb_avx2_cos_f32);  break;
             case MathFunc::TANH: sym = "_ZGVdN8v_tanhf"; fallback = reinterpret_cast<void*>(&fb_avx2_tanh_f32); break;
+            case MathFunc::ERF:  sym = "_ZGVdN8v_erff";  fallback = reinterpret_cast<void*>(&fb_avx2_erf_f32);  break;
             case MathFunc::POW:  sym = "_ZGVdN8vv_powf"; fallback = reinterpret_cast<void*>(&fb_avx2_pow_f32);  break;
         }
     } else if (avx512 && !f32) {
@@ -499,6 +504,7 @@ void* JIT::resolveMathFn(MathFunc fn, SIMDMode mode, Precision prec, LaneWidth w
             case MathFunc::SIN:  sym = "_ZGVeN8v_sin";  fallback = reinterpret_cast<void*>(&fb_avx512_sin_f64);  break;
             case MathFunc::COS:  sym = "_ZGVeN8v_cos";  fallback = reinterpret_cast<void*>(&fb_avx512_cos_f64);  break;
             case MathFunc::TANH: sym = "_ZGVeN8v_tanh"; fallback = reinterpret_cast<void*>(&fb_avx512_tanh_f64); break;
+            case MathFunc::ERF:  sym = "_ZGVeN8v_erf";  fallback = reinterpret_cast<void*>(&fb_avx512_erf_f64);  break;
             case MathFunc::POW:  sym = "_ZGVeN8vv_pow"; fallback = reinterpret_cast<void*>(&fb_avx512_pow_f64);  break;
         }
     } else {
@@ -508,6 +514,7 @@ void* JIT::resolveMathFn(MathFunc fn, SIMDMode mode, Precision prec, LaneWidth w
             case MathFunc::SIN:  sym = "_ZGVeN16v_sinf";  fallback = reinterpret_cast<void*>(&fb_avx512_sin_f32);  break;
             case MathFunc::COS:  sym = "_ZGVeN16v_cosf";  fallback = reinterpret_cast<void*>(&fb_avx512_cos_f32);  break;
             case MathFunc::TANH: sym = "_ZGVeN16v_tanhf"; fallback = reinterpret_cast<void*>(&fb_avx512_tanh_f32); break;
+            case MathFunc::ERF:  sym = "_ZGVeN16v_erff";  fallback = reinterpret_cast<void*>(&fb_avx512_erf_f32);  break;
             case MathFunc::POW:  sym = "_ZGVeN16vv_powf"; fallback = reinterpret_cast<void*>(&fb_avx512_pow_f32);  break;
         }
     }
@@ -1109,7 +1116,7 @@ void JIT::analyzeAST(BaseNode* node,
     } else if (auto* un = dynamic_cast<UnaryNode*>(node)) {
         if (dynamic_cast<ExpNode*>(un) || dynamic_cast<LogNode*>(un) ||
             dynamic_cast<SinNode*>(un) || dynamic_cast<CosNode*>(un) ||
-            dynamic_cast<TanhNode*>(un)) {
+            dynamic_cast<TanhNode*>(un) || dynamic_cast<ErfNode*>(un)) {
             hasMathCalls_ = true;
         }
         analyzeAST(un->child, varCounts, constCounts);
@@ -1330,6 +1337,7 @@ int JIT::emitExpr(BaseNode* node, LaneWidth w) {
         else if (dynamic_cast<SinNode*>(un))  mf = MathFunc::SIN;
         else if (dynamic_cast<CosNode*>(un))  mf = MathFunc::COS;
         else if (dynamic_cast<TanhNode*>(un)) mf = MathFunc::TANH;
+        else if (dynamic_cast<ErfNode*>(un))  mf = MathFunc::ERF;
         else {
             throw std::runtime_error("JIT: operador unario nao suportado: " + un->getIdentifier());
         }

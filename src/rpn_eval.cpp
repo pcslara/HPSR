@@ -35,6 +35,7 @@ struct LogOp    { template <typename T> T operator()(T x) const noexcept { retur
 struct SinOp    { template <typename T> T operator()(T x) const noexcept { return std::sin(x); } };
 struct CosOp    { template <typename T> T operator()(T x) const noexcept { return std::cos(x); } };
 struct TanhOp   { template <typename T> T operator()(T x) const noexcept { return std::tanh(x); } };
+struct ErfOp    { template <typename T> T operator()(T x) const noexcept { return std::erf(x); } };
 
 inline bool isFiniteBits(double x) noexcept {
     uint64_t u = 0;
@@ -205,6 +206,7 @@ RPNEvaluator::Operand RPNEvaluator::compileNode(const BaseNode* node,
         else if (dynamic_cast<const SinNode*>(un))    op = Op::SIN;
         else if (dynamic_cast<const CosNode*>(un))    op = Op::COS;
         else if (dynamic_cast<const TanhNode*>(un))   op = Op::TANH;
+        else if (dynamic_cast<const ErfNode*>(un))    op = Op::ERF;
         else {
             throw std::runtime_error("RPNEvaluator: operador unario nao suportado: " +
                                      un->getIdentifier());
@@ -271,6 +273,7 @@ const T* RPNEvaluator::evalBlock(const T* const* X_cols,
                 case Op::SIN:    execUnary<SinOp,    T, FixedLen>(dst, aPtr, aVal, aScalar, runtimeLen, SinOp{});    break;
                 case Op::COS:    execUnary<CosOp,    T, FixedLen>(dst, aPtr, aVal, aScalar, runtimeLen, CosOp{});    break;
                 case Op::TANH:   execUnary<TanhOp,   T, FixedLen>(dst, aPtr, aVal, aScalar, runtimeLen, TanhOp{});   break;
+                case Op::ERF:    execUnary<ErfOp,    T, FixedLen>(dst, aPtr, aVal, aScalar, runtimeLen, ErfOp{});   break;
                 default: break;
             }
             continue;

@@ -77,7 +77,8 @@ private:
         LOG,
         SIN,
         COS,
-        TANH
+        TANH,
+        ERF
     };
 
     enum class OperandKind : uint8_t {

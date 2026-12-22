@@ -236,6 +236,15 @@ public:
     std::string getIdentifier() const override;
 };
 
+class ErfNode : public UnaryNode {
+public:
+    explicit ErfNode(BaseNode* child);
+    double operate(double v) const override;
+    float operate(float v) const override;
+    std::string getIdentifier() const override;
+};
+
+
 // --- Folhas ---
 class VariableNode : public LeafNode {
 public:
