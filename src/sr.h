@@ -49,21 +49,21 @@ enum class OptimizerType {
 struct SRConfig {
     int populationSize = 120;            // tamanho da populacao por ilha
     int maxGenerations = 250;
-    int elitismCount = 3;
+    int elitismCount   = 3;
     int tournamentSize = 3;
     int minInitDepth = 1;
     int maxInitDepth = 4;
-    int maxTreeDepth = 8;
-    int lbfgsMaxIter = 40;
+    int maxTreeDepth = 7;
+    int lbfgsMaxIter = 35;
     int lbfgsHistory = 10;
     int earlyStopPatience = 0;          // 0 = desabilitado; >0 = para apos N geracoes sem melhora no BIC
     double mutationRate = 0.25;
     double hoistMutationProb = 0.25;    // poda: promove um filho para o lugar do pai
     double subtreeMutationProb = 0.25;  // substitui o no por uma subarvore nova
     double immigrantRate = 0.10;        // fracao de arvores novas rasas por geracao
-    double parsimonyWeight = 2.0;       // peso da complexidade no criterio BIC
+    double parsimonyWeight = 8.0;       // peso da complexidade no criterio BIC
     double targetCost = 1e-8;
-    bool useJIT = false;
+    bool useJIT = true;
     SIMDMode simdMode = SIMDMode::AUTO;
     Precision precision = Precision::F64; // Precision::F64 ou Precision::F32
     bool mixedPrecision = false;          // true: triagem e sonda L-BFGS em F32, polimento/BIC em F64
@@ -73,7 +73,7 @@ struct SRConfig {
     unsigned int seed = 2026;           // semente deterministica da evolucao
 
     int lbfgsProbeIter = 12;            // iteracoes iniciais de sonda antes de liberar o teto
-    int lbfgsTopK = 16;                 // top-K por MSE inicial que recebem teto completo
+    int lbfgsTopK = 12;                 // top-K por MSE inicial que recebem teto completo
     double lbfgsSkipFactor = 1e4;       // pula L-BFGS se initialMSE > bestCost * lbfgsSkipFactor
     double lbfgsImproveRatio = 0.25;    // exige reducao minima na sonda para continuar ate lbfgsMaxIter
 
@@ -81,7 +81,7 @@ struct SRConfig {
     int migrationInterval = 10;         // migra a cada N geracoes
     int migrationCount = 3;             // quantos elites migram por ilha
 
-    OptimizerType optimizer = OptimizerType::MIXED_ISLANDS;
+    OptimizerType optimizer = OptimizerType::LBFGS;
     int bfgsMaxDim = 16;                // Acima disso, BFGS Denso faz fallback automatico para L-BFGS
 
     double insertMutationProb = 0.25;
